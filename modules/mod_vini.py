@@ -2348,20 +2348,15 @@ def sezione_valore_mercato() -> None:
 
     if st.button("🔄 Aggiornamento valore di mercato", type="primary", key="vm_btn"):
         vm.richiedi_aggiornamento_web()
-        try:
-            import webbrowser
-            webbrowser.open(URL_ATTIVITA_VALORI, new=2)   # apre la pagina dell'attività nel browser
-        except Exception:
-            pass
         st.session_state["_vm_avvio"] = True
         st.rerun()
     if st.session_state.pop("_vm_avvio", False) or stato["in_attesa"]:
-        st.info("🔎 Per far partire la ricerca **subito**: nella pagina di Claude che si è aperta premi "
-                "**▶ Esegui ora**. In circa 10-20 minuti i nuovi prezzi compaiono qui. "
-                "Se non premi nulla, la ricerca parte comunque lunedì alle 20:30.")
+        st.info("🔎 Per far partire la ricerca **subito**: apri la pagina dell'attività qui sotto e premi "
+                "**▶ Esegui ora** (serve il PC acceso con Chrome). In circa 10-20 minuti i nuovi prezzi "
+                "compaiono qui. Se non premi nulla, la ricerca parte comunque lunedì alle 20:30.")
         st.link_button("Apri la pagina «Valore di mercato cantina» su Claude", URL_ATTIVITA_VALORI)
-    st.caption("Aggiornamento automatico: ogni lunedì alle 20:30, se sono passati 30 giorni dall'ultimo "
-               "o se hai premuto il pulsante.")
+    st.caption("Aggiornamento automatico: ogni lunedì alle 20:30 (dal tuo PC, che deve essere acceso), "
+               "se sono passati 30 giorni dall'ultimo o se hai premuto il pulsante.")
 
     vini = vm.vini_da_valutare()
     correnti = vm.valori_correnti()

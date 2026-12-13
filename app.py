@@ -113,6 +113,12 @@ moduli, errori_import = scopri_moduli()
 errori_init = inizializza(tuple(m["id"] for m, _ in moduli), moduli)
 per_id = {m["id"]: (m, mod) for m, mod in moduli}
 
+# Pagina di scambio dati con le attività automatiche (indirizzo: .../?scambio=1)
+if st.query_params.get("scambio"):
+    import scambio
+    scambio.render()
+    st.stop()
+
 # --------------------------------------------------------------------------
 # Menu laterale
 # --------------------------------------------------------------------------
