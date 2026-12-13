@@ -2333,8 +2333,8 @@ def sezione_fasi_vita() -> None:
             st.caption("Non sono presenti su Viniou e non hanno ancora una stima.")
     agg = fv.carica().get("aggiornato_il")
     n_stime = sum(1 for r in righe if r["voce"] and r["voce"].get("fonte") == "Stima Claude")
-    st.caption((f"Dati letti da Viniou il {_data_it(agg)} (sola lettura). Aggiornamento automatico ogni sabato "
-                "sera; per farlo subito chiedi a Claude «aggiorna le fasi di vita da Viniou»." if agg else "")
+    st.caption((f"Dati letti da Viniou il {_data_it(agg)} (sola lettura). Aggiornamento automatico ogni lunedì sera, dopo il valore di mercato"
+                "; per farlo subito chiedi a Claude «aggiorna le fasi di vita da Viniou»." if agg else "")
                + (f" {n_stime} vini non presenti su Viniou hanno una stima di Claude basata sulle finestre di "
                   "bevibilità dei critici (indicata con «stima»)." if n_stime else ""))
 
