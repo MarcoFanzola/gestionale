@@ -119,12 +119,13 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
             m.descrizione, m.categoria = f"{(benef or 'BONIFICO').upper()} - INVESTIMENTO", "Investimenti"
         else:
             m.descrizione = (benef or "BONIFICO").upper()
-    elif "delega f24" in t or t.startswith("ritenuta") or "imposta" in t or "bollo" in t:
-        m.descrizione = (tipo if "f24" in t else f"{tipo} - {completa[:40]}").upper()
+    elif ("delega f24" in t or "delega i24" in t or "delega f23" in t or t.startswith("ritenuta")
+          or "impost" in t or "bollo" in t or "pagamento bollettino" in t and "pa" in t.split()):
+        m.descrizione = (tipo if ("f24" in t or "i24" in t) else f"{tipo} - {completa[:40]}").upper()
         m.categoria = "Tasse e imposte"
     elif regole.e_investimento(f"{tipo} {completa}"):
         m.descrizione, m.categoria = f"{tipo} - {completa[:45]}".upper(), "Investimenti"
-    elif t.startswith("commissioni") or t.startswith("canone"):
+    elif t.startswith("commiss") or t.startswith("canone"):
         m.descrizione, m.categoria = (completa or tipo).upper()[:70], "Commissioni bancarie"
     elif "assicurazione" in t:
         m.descrizione, m.categoria = f"{tipo} - {completa[:40]}".upper(), "Assicurazioni"
@@ -159,9 +160,19 @@ def leggi_conto_mediobanca(file) -> list[MovBanca]:
         m = MovBanca(data=pd.to_datetime(r["Data contabile"], dayfirst=True).date(), testo=testo, importo=importo,
                      fonte="Conto Mediobanca", metodo="Conto Mediobanca",
                      metodi_match=("Conto Mediobanca", "Bonifico"))
-        tl = testo.lower()
-        if "fanzola marco" in tl.replace("  ", " ") and ("bonif" in tl or "girofondi" in tl):
+        tl = re.sub(r"\s+", " ", testo.lower())
+        if "fanzola marco" in tl and ("bonif" in tl or "girofondi" in tl or "giroconto" in tl):
             m.escluso = "Giroconto da/verso un tuo altro conto"
+        elif tl.startswith("bancomat") or "prelievo" in tl:
+            m.descrizione, m.categoria = "PRELIEVO", "Contanti"
+            m.metodo, m.metodi_match = "Bancomat", ("Bancomat", "Conto Mediobanca")
+        elif importo < 0 and tl.startswith("titoli") and not any(k in tl for k in ("cedol", "dividend", "proventi")):
+            # entrate da titoli: vendite, rimborsi di fondi, scadenze o eventi sui certificati
+            nome = testo.split(" - ", 1)[-1].strip()
+            m.descrizione, m.categoria = f"RIMBORSO/VENDITA - {nome}".upper()[:70], "Disinvestimenti"
+        elif importo > 0 and tl.startswith("titoli"):
+            nome = testo.split(" - ", 1)[-1].strip()
+            m.descrizione, m.categoria = f"ACQUISTO/SOTTOSCRIZIONE - {nome}".upper()[:70], "Investimenti"
         elif importo < 0 and regole.e_disinvestimento(testo):
             m.descrizione, m.categoria = testo.upper()[:70], "Disinvestimenti"
         elif importo < 0 and any(k in tl for k in ("cedol", "dividend", "proventi", "interess")):
@@ -171,9 +182,9 @@ def leggi_conto_mediobanca(file) -> list[MovBanca]:
         elif regole.e_investimento(testo):
             nome = testo.split(" - ")[-1].strip()
             m.descrizione, m.categoria = f"SOTTOSCRIZIONE - {nome}".upper()[:70], "Investimenti"
-        elif "imposta" in tl or "bollo" in tl or "ritenuta" in tl or "f24" in tl:
+        elif "impost" in tl or "bollo" in tl or "ritenuta" in tl or "f24" in tl or "tasse" in tl:
             m.descrizione, m.categoria = testo.upper()[:70], "Tasse e imposte"
-        elif "commission" in tl or "canone" in tl or "spese" in tl:
+        elif "commission" in tl or "canone" in tl or "spese" in tl or "costo" in tl:
             m.descrizione, m.categoria = testo.upper()[:70], "Commissioni bancarie"
         else:
             m.descrizione = testo.upper()[:70]
@@ -249,7 +260,8 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
     a["giorno"] = a["data"].dt.date
     a = a[(a["giorno"] >= inizio - timedelta(days=TOLLERANZA_GIORNI)) &
           (a["giorno"] <= fine + timedelta(days=TOLLERANZA_GIORNI))]
-    a["segno"] = a["tipo"].map(lambda t: -1 if t == "Entrata" else 1)
+    # entrate e disinvestimenti sono soldi che arrivano sul conto: segno negativo come negli estratti
+    a["segno"] = [-1 if (t == "Entrata" or c == "Disinvestimenti") else 1 for t, c in zip(a["tipo"], a["categoria"])]
     a["netto"] = a["importo"] * a["segno"]
     liberi = set(a.index)
     abbinati, differenze, restanti = [], [], []
@@ -296,6 +308,7 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
         return any(met == metodo and ini <= giorno <= fin for (_, met), (ini, fin) in coperture.items())
 
     # le entrate dei conti si importano a parte: qui si controllano solo le uscite
-    solo_app = a.loc[[k for k in liberi if a.at[k, "netto"] > 0 and coperto(k)]].sort_values("data")
+    solo_app = a.loc[[k for k in liberi if a.at[k, "netto"] > 0 and a.at[k, "tipo"] != "Giroconto"
+                      and coperto(k)]].sort_values("data")
     return {"abbinati": abbinati, "differenze": differenze, "mancanti": mancanti, "solo_app": solo_app,
             "esclusi": esclusi, "periodo": (inizio, fine), "metodi": metodi}

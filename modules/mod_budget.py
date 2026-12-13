@@ -1109,15 +1109,10 @@ def sezione_controllo(df: pd.DataFrame) -> None:
             righe.append({"aggiungi": True, "data": m.data, "descrizione": m.descrizione or m.testo[:70].upper(),
                           "importo": round(abs(m.importo), 2), "metodo": m.metodo, "categoria": cat,
                           "da_banca": m.testo[:120]})
+        # niente controllo doppioni qui: l'abbinamento uno-a-uno ha già escluso i movimenti presenti
         righe = pd.DataFrame(righe)
-        doppi = possibili_doppioni(righe)
-        righe["aggiungi"] = [d is None for d in doppi]
-        righe["gia_presente"] = [d or "" for d in doppi]
-        if any(doppi):
-            st.warning("⚠️ Alcuni movimenti sembrano già presenti con un'altra data o un altro conto: li ho tolti "
-                       "dalla selezione (colonna «Già presente?»).")
         tab = st.data_editor(righe, hide_index=True, width="stretch", key=f"pc_tab_{v}",
-                             disabled=["data", "da_banca", "gia_presente"],
+                             disabled=["data", "da_banca"],
                              column_config={
                                  "aggiungi": st.column_config.CheckboxColumn("➕", width="small"),
                                  "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
@@ -1126,8 +1121,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                                  "metodo": st.column_config.SelectboxColumn(
                                      "Metodo", options=[x["nome"] for x in _metodi(False)] + ["Conto Mediobanca"]),
                                  "categoria": st.column_config.SelectboxColumn("Categoria", options=cats),
-                                 "da_banca": st.column_config.TextColumn("Testo della banca", width="medium"),
-                                 "gia_presente": st.column_config.TextColumn("⚠️ Già presente?")})
+                                 "da_banca": st.column_config.TextColumn("Testo della banca", width="medium")})
         scelti = tab[tab["aggiungi"]]
         if st.button(f"➕ Aggiungi {len(scelti)} movimenti", type="primary", disabled=scelti.empty):
             db.backup(f"prima_controllo_{datetime.now():%Y%m%d_%H%M}.db")

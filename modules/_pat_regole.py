@@ -43,7 +43,7 @@ def e_investimento(testo: str) -> bool:
 
 # Entrate che sono solo rientro di capitale investito (vendite, rimborsi di titoli e fondi): non sono reddito
 DISINVESTIMENTI = [r"COMPRAVENDITA", r"\bVENDITA\s+(DI\s+)?(TITOL|AZION|OBBLIGAZ|FOND|QUOTE|ETF)", r"^VENDITA\b",
-                   r"RIMBORSO\s+(TITOL|FOND|QUOTE|OBBLIGAZ|SICAV|POLIZZA)", r"RISCATTO", r"DISINVEST",
+                   r"RIMBORSO\s+(TITOL|FOND|QUOTE|OBBLIGAZ|SICAV|POLIZZA)", r"\bRIMB\.\s*(SICAV|SGR|FOND)", r"RISCATTO", r"DISINVEST",
                    r"\bSWITCH\b", r"\bSICAV\b", r"LIQUIDAZIONE\s+(QUOTE|FOND|POLIZZA)", r"SCADENZA\s+(TITOL|BTP|OBBLIG)"]
 _DIS = [re.compile(p) for p in DISINVESTIMENTI]
 _NON_DIS = [re.compile(p) for p in (r"CEDOL", r"DIVIDEND", r"PROVENTI", r"INTERESS", r"STIPEND")]
