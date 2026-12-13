@@ -195,6 +195,138 @@ def leggi_conto_mediobanca(file) -> list[MovBanca]:
     return out
 
 
+# --------------------------------------------------------------------------
+# K&H (Ungheria): "számlatörténet" in Excel, uno per conto (EUR, HUF, conti titoli)
+# --------------------------------------------------------------------------
+def e_kh_movimenti(file) -> bool:
+    try:
+        file.seek(0)
+        testa = pd.read_excel(file, nrows=2)
+        file.seek(0)
+    except Exception:
+        return False
+    return {"Könyvelés dátuma", "Összeg", "Típus"} <= {str(c).strip() for c in testa.columns}
+
+
+def _in_euro(importo: float, valuta: str, giorno: date) -> tuple[float, str]:
+    if valuta in ("EUR", "", None):
+        return importo, ""
+    from modules import _pat_patrimonio as patrimonio
+    cambio = patrimonio.tasso_del_giorno(valuta, giorno)
+    if not cambio:
+        raise ValueError(f"cambio EUR/{valuta} non disponibile")
+    return round(importo / cambio, 2), f" [{importo:,.0f} {valuta}]".replace(",", ".")
+
+
+def leggi_kh_movimenti(file) -> list[MovBanca]:
+    file.seek(0)
+    df = pd.read_excel(file)
+    df.columns = [str(c).strip() for c in df.columns]
+    df = df[pd.to_datetime(df["Könyvelés dátuma"], errors="coerce").notna() & df["Összeg"].notna()]
+    valuta_conto = df["Összeg devizaneme"].dropna().mode()
+    valuta_conto = valuta_conto.iloc[0] if len(valuta_conto) else "EUR"
+    out = []
+    for _, r in df.iterrows():
+        giorno = pd.to_datetime(r["Könyvelés dátuma"]).date()
+        valuta = r["Összeg devizaneme"] if isinstance(r["Összeg devizaneme"], str) else valuta_conto
+        imp_eur, nota_valuta = _in_euro(-float(r["Összeg"]), valuta, giorno)   # > 0 uscita
+        tipo = str(r["Típus"]) if isinstance(r["Típus"], str) else "Pagamento con carta (in corso)"
+        partner = re.sub(r"\s+", " ", str(r.get("Partner elnevezése") or "")).strip()
+        partner = "" if partner == "nan" else partner
+        nota = re.sub(r"\s+", " ", str(r.get("Közlemény") or "")).strip()
+        nota = "" if nota == "nan" else nota
+        tl = (tipo + " " + nota).lower()
+        m = MovBanca(data=giorno, testo=f"{tipo} · {partner or nota[:50]}{nota_valuta}", importo=imp_eur,
+                     fonte=f"Conto K&H {valuta_conto}", metodo="Bonifico", metodi_match=("Bonifico",))
+        if valuta != "EUR":
+            m.extra["tolleranza"] = 0.05        # l'importo in euro registrato a mano può usare un cambio diverso
+        if partner and banche._e_titolare(partner) and "munkab" not in tl:
+            m.escluso = "Movimento da/verso un tuo altro conto"
+        elif "vásárlás" in tl or not isinstance(r["Típus"], str):                     # pagamento con carta
+            m.descrizione = re.sub(r"\s{2,}", " ", partner).upper()[:70]
+            m.metodo, m.metodi_match = "Carta K&H", ("Carta K&H",)
+        elif "készpénz" in tl or "atm" in tl:
+            m.descrizione, m.categoria = "PRELIEVO", "Contanti"
+            m.metodo, m.metodi_match = "Bancomat", ("Bancomat", "Carta K&H")
+        elif ("díj" in tl or "dij" in tl) and "visszatérítés" not in tl:
+            m.descrizione, m.categoria = f"COMMISSIONI K&H - {tipo}".upper()[:70], "Commissioni bancarie"
+        elif "saját" in tl or "átvezetés" in tl or "top-up" in tl:
+            m.escluso = "Giroconto tra i tuoi conti K&H"
+        elif "teljesült megbízás" in tl or " db " in f" {nota.lower()} ":                # ordine titoli eseguito
+            nome = re.sub(r"^[\d.,]+\s*db\s*", "", nota)[:55]
+            if m.importo > 0:
+                m.descrizione, m.categoria = f"SOTTOSCRIZIONE - {nome}".upper(), "Investimenti"
+            else:
+                m.descrizione, m.categoria = f"VENDITA/RIMBORSO - {nome}".upper(), "Disinvestimenti"
+        elif "munkab" in tl or "óvártej" in partner.lower() or "ovartej" in partner.lower():
+            m.descrizione, m.categoria = f"{partner} - STIPENDIO".upper(), "Stipendio"
+        elif "kamat" in tl:
+            m.descrizione, m.categoria = "INTERESSI CONTO K&H", "Rendite finanziarie"
+        elif "díj" in tl or "dij" in tl:
+            if "visszatérítés" in tl:                     # rimborso del canone (si annulla con il canone)
+                m.descrizione, m.categoria = "RIMBORSO CANONE K&H", "Rimborsi"
+            else:
+                m.descrizione, m.categoria = f"COMMISSIONI K&H - {tipo}".upper()[:70], "Commissioni bancarie"
+        elif "visszatérítés" in tl:
+            m.descrizione, m.categoria = f"RIMBORSO - {tipo}".upper()[:70], "Rimborsi"
+        else:
+            m.descrizione = (partner or f"{tipo} {nota[:40]}").upper()[:70]
+        out.append(m)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Wise: "transaction-history.csv"
+# --------------------------------------------------------------------------
+def e_wise(file) -> bool:
+    try:
+        file.seek(0)
+        prima = file.read(200)
+        file.seek(0)
+    except Exception:
+        return False
+    if isinstance(prima, bytes):
+        prima = prima.decode("utf-8", "ignore")
+    return "Identificativo del trasferimento" in prima or "TransferWise ID" in prima
+
+
+def leggi_wise(file) -> list[MovBanca]:
+    file.seek(0)
+    df = pd.read_csv(file, dtype=str)
+    out = []
+    for _, r in df.iterrows():
+        if str(r.get("Stato", "")).upper() not in ("COMPLETED", ""):
+            continue
+        importo = float(r.get("Importo di origine (dopo le commissioni)") or 0)
+        commissione = float(r.get("Importo della commissione di origine") or 0) if str(
+            r.get("Importo della commissione di origine") or "").strip() not in ("", "nan") else 0.0
+        if not importo:
+            continue
+        giorno = pd.to_datetime(r["Creato il"]).date()
+        uscita = str(r["Direzione"]).upper() == "OUT"
+        valore = round(importo + commissione, 2) if uscita else -importo
+        nome = str(r.get("Nome del destinatario") or "").strip() if uscita else str(r.get("Nome d'origine") or "")
+        nome = "" if nome == "nan" else nome
+        cat_wise = str(r.get("Categoria") or "")
+        valuta_dest = str(r.get("Valuta di destinazione") or "EUR")
+        estero = "" if valuta_dest in ("EUR", "nan") else \
+            f" [{r.get('Importo di destinazione (dopo le commissioni)')} {valuta_dest}]"
+        m = MovBanca(data=giorno, testo=f"{cat_wise} · {nome}{estero}", importo=valore, fonte="Wise",
+                     metodo="Carta Wise", metodi_match=("Carta Wise",), descrizione=nome.upper()[:70])
+        if not uscita and ("denaro aggiunto" in cat_wise.lower() or banche._e_titolare(nome)):
+            m.escluso = "Ricarica di Wise da un tuo altro conto"
+        elif uscita and banche._e_titolare(nome):
+            m.escluso = "Trasferimento verso un tuo altro conto"
+        elif cat_wise.lower() == "liquidità":
+            m.descrizione, m.categoria = "PRELIEVO", "Contanti"
+            m.metodi_match = ("Carta Wise", "Bancomat")
+        elif not uscita:
+            m.descrizione, m.categoria = (f"CASHBACK WISE" if "cashback" in str(r.get("Causale", "")).lower()
+                                          else f"WISE - {nome}".upper()[:70]), "Rimborsi"
+        out.append(m)
+    return out
+
+
 def banche_num(x) -> float:
     if x is None or (isinstance(x, float) and pd.isna(x)) or not str(x).strip():
         return 0.0
@@ -212,6 +344,10 @@ def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
                 movimenti += leggi_conto_fineco(f)
             elif e_conto_mediobanca(f):
                 movimenti += leggi_conto_mediobanca(f)
+            elif e_kh_movimenti(f):
+                movimenti += leggi_kh_movimenti(f)
+            elif e_wise(f):
+                movimenti += leggi_wise(f)
             else:
                 ignoti.append(f.name)
         except Exception as e:
@@ -296,7 +432,12 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
         return punteggio.idxmin()
 
     for m in sorted(attivi, key=lambda x: x.data):            # 1° giro: stesso importo
-        k = migliore(m, 0.015, TOLLERANZA_GIORNI)
+        tolleranza = max(0.015, abs(m.importo) * m.extra.get("tolleranza", 0))
+        k = migliore(m, tolleranza, TOLLERANZA_GIORNI)
+        # importi convertiti da altra valuta: con la tolleranza più larga accetto solo lo stesso metodo
+        if k is not None and tolleranza > 0.015 and abs(a.at[k, "netto"] - m.importo) > 0.015 \
+                and a.at[k, "metodo"] not in m.metodi_match:
+            k = None
         if k is None:
             restanti.append(m)
         else:
@@ -321,9 +462,15 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
             ini, fin = coperture.get((m.fonte, metodo), (m.data, m.data))
             coperture[(m.fonte, metodo)] = (min(ini, m.data), max(fin, m.data))
 
+    # "Bonifico" e "Bancomat" sono metodi generici (li usi con più banche): li considero coperti solo dagli
+    # estratti della banca principale, altrimenti un estratto K&H segnalerebbe tutti i bonifici Fineco
+    principali = {"Conto Fineco", "Carta Fineco"}
+
     def coperto(k) -> bool:
         giorno, metodo = a.at[k, "giorno"], a.at[k, "metodo"]
-        return any(met == metodo and ini <= giorno <= fin for (_, met), (ini, fin) in coperture.items())
+        return any(met == metodo and ini <= giorno <= fin and (metodo not in ("Bonifico", "Bancomat")
+                                                              or fonte in principali)
+                   for (fonte, met), (ini, fin) in coperture.items())
 
     # le entrate dei conti si importano a parte: qui si controllano solo le uscite
     solo_app = a.loc[[k for k in liberi if a.at[k, "netto"] > 0 and a.at[k, "tipo"] != "Giroconto"

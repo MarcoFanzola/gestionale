@@ -22,6 +22,7 @@ import threading
 import traceback
 from pathlib import Path
 
+import altair as alt
 import streamlit as st
 
 import database as db
@@ -32,6 +33,16 @@ if not hasattr(db, "DATA_DIR"):
     importlib.reload(db)
 
 import accesso
+
+# Grafici: numeri all'italiana (1.234,56) in assi ed etichette
+_LOCALE_IT = {"number": {"decimal": ",", "thousands": ".", "grouping": [3], "currency": ["€ ", ""]}}
+try:
+    @alt.theme.register("italiano", enable=True)
+    def _tema_italiano():
+        return alt.theme.ThemeConfig({"config": {"locale": _LOCALE_IT}})
+except AttributeError:  # altair < 5.5
+    alt.themes.register("italiano", lambda: {"config": {"locale": _LOCALE_IT}})
+    alt.themes.enable("italiano")
 import archivio_dati
 import inbox
 
@@ -126,6 +137,14 @@ if st.query_params.get("scambio"):
 st.html("""<script>
   const d = document;
   d.documentElement.lang = "it";
+  // Numeri nelle tabelle: punto per le migliaia anche sotto 10.000 (1.234,56). Il formato italiano del
+  // browser non separa le migliaia dei numeri di 4 cifre, quello tedesco sì ed è identico per il resto.
+  try {
+    if (!window.__numeriItaliani) {
+      Object.defineProperty(Navigator.prototype, "languages", {get: () => ["de-DE", "it-IT"], configurable: true});
+      window.__numeriItaliani = true;
+    }
+  } catch (e) {}
   d.documentElement.setAttribute("translate", "no");
   if (!d.querySelector('meta[name="google"]')) {
     const m = d.createElement("meta"); m.name = "google"; m.content = "notranslate"; d.head.appendChild(m);

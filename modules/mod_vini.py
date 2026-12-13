@@ -1943,7 +1943,7 @@ def sezione_consumati() -> None:
                           "Annata": df["annata"], "Occasione": df["occasione"], "Prezzo": df["prezzo"],
                           "Acquisto": df["data_acquisto"].map(_data_it)})
     ev = st.dataframe(vista, hide_index=True, on_select="rerun", selection_mode="single-row", key="tab_cons",
-                      column_config={"Prezzo": st.column_config.NumberColumn(format="€ %.2f")})
+                      column_config={"Prezzo": st.column_config.NumberColumn(format="euro", step=0.01)})
     if ev and ev.selection.rows:
         bid = int(vista.iloc[ev.selection.rows[0]]["#"])
         if st.button("↩️ Ripristina la bottiglia selezionata come disponibile"):

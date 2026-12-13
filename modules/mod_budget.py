@@ -383,7 +383,7 @@ def _sezione_doppioni() -> None:
         ed = st.data_editor(vista, hide_index=True, width="stretch", key="pv_doppi",
                             disabled=["importo", "primo", "secondo (da eliminare)"],
                             column_config={"elimina": st.column_config.CheckboxColumn("🗑️", width="small"),
-                                           "importo": st.column_config.NumberColumn("Importo €", format="%.2f"),
+                                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
                                            "id_b": None})
         scelti = ed[ed["elimina"]]["id_b"].tolist()
         if st.button(f"🗑️ Elimina {len(scelti)} doppioni", disabled=not scelti):
@@ -410,7 +410,7 @@ def _sezione_investimenti_come_spese(df: pd.DataFrame) -> None:
                             column_config={"sposta": st.column_config.CheckboxColumn("📈", width="small"),
                                            "id": None,
                                            "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                           "importo": st.column_config.NumberColumn("Importo €", format="%.2f")})
+                                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01)})
         scelti = ed[ed["sposta"]]["id"].tolist()
         if st.button(f"📈 Sposta {len(scelti)} in Investimenti", type="primary", disabled=not scelti):
             cid = _ids("pat_categorie")["Investimenti"]
@@ -437,7 +437,7 @@ def _sezione_disinvestimenti_come_entrate(df: pd.DataFrame) -> None:
                             column_config={"sposta": st.column_config.CheckboxColumn("🔄", width="small"),
                                            "id": None,
                                            "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                           "importo": st.column_config.NumberColumn("Importo €", format="%.2f")})
+                                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01)})
         scelti = ed[ed["sposta"]]["id"].tolist()
         if st.button(f"🔄 Sposta {len(scelti)} in Disinvestimenti", type="primary", disabled=not scelti):
             cid = _ids("pat_categorie")["Disinvestimenti"]
@@ -488,6 +488,7 @@ def sezione_movimenti(df: pd.DataFrame) -> None:
         vista = vista.head(2000)
 
     tabella = vista[["id", "data", "descrizione", "importo", "categoria", "metodo", "note"]].copy()
+    tabella["note"] = tabella["note"].fillna("")
     tabella.insert(0, "elimina", False)
     modificata = st.data_editor(
         tabella, hide_index=True, width="stretch", key=f"pv_editor_{st.session_state.get('pv_ver', 0)}",
@@ -497,7 +498,7 @@ def sezione_movimenti(df: pd.DataFrame) -> None:
             "id": None,
             "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
             "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
-            "importo": st.column_config.NumberColumn("Importo €", format="%.2f", min_value=0),
+            "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01, min_value=0),
             "categoria": st.column_config.SelectboxColumn("Categoria",
                                                           options=[x["nome"] for x in _categorie(False)]),
             "metodo": st.column_config.SelectboxColumn("Metodo", options=[x["nome"] for x in _metodi(False)]),
@@ -715,7 +716,7 @@ def sezione_entrate(df: pd.DataFrame) -> None:
     st.dataframe(vista, hide_index=True, width="stretch",
                  column_config={"data": "Data", "descrizione": st.column_config.TextColumn("Descrizione",
                                                                                           width="large"),
-                                "importo": st.column_config.NumberColumn("Importo €", format="%.2f"),
+                                "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
                                 "categoria": "Categoria", "metodo": "Conto", "note": "Note"})
     st.caption("Per cambiare la categoria di un'entrata usa la sezione 📋 Movimenti (filtro Tipo = Entrata).")
 
@@ -1031,7 +1032,7 @@ def sezione_import_export(df: pd.DataFrame) -> None:
                            "gia_presente": st.column_config.TextColumn("⚠️ Già presente?", width="medium"),
                            "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
                            "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
-                           "importo": st.column_config.NumberColumn("Importo €", format="%.2f"),
+                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
                            "metodo": "Conto / metodo",
                            "categoria": st.column_config.SelectboxColumn("Categoria", options=tutte, required=True),
                            "note": "Note"})
@@ -1067,7 +1068,9 @@ def _riga_app(r) -> str:
 
 def sezione_controllo(df: pd.DataFrame) -> None:
     st.caption("Carica gli estratti scaricati dalla banca: **carta Fineco** (estratti mensili e movimenti del "
-               "mese, .xlsx), **conto Fineco** (movimenti, .xlsx), **conto Mediobanca** (lista movimenti, .csv). "
+               "mese, .xlsx), **conto Fineco** (movimenti, .xlsx), **conto Mediobanca** (lista movimenti, .csv), **K&H** "
+               "(számlatörténet .xls di ogni conto: euro, fiorini, conti titoli — i fiorini sono convertiti al cambio "
+               "BCE del giorno), **Wise** (transaction-history .csv). "
                "Puoi caricarne tanti insieme. L'app li confronta con i movimenti già registrati (stesso importo, "
                "data entro una settimana) e ti mostra cosa manca. Giroconti tra i tuoi conti e saldo mensile della carta "
                "non vengono contati.")
@@ -1076,7 +1079,8 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                              key=f"pc_files_{v}")
     if not files:
         return
-    banca, ignoti = controllo.leggi_estratti(files)
+    with st.spinner("Leggo gli estratti e li confronto con i movimenti registrati…"):
+        banca, ignoti = controllo.leggi_estratti(files)
     if ignoti:
         st.warning("File non riconosciuti: " + ", ".join(ignoti))
     if not banca:
@@ -1117,7 +1121,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                                  "aggiungi": st.column_config.CheckboxColumn("➕", width="small"),
                                  "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
                                  "descrizione": st.column_config.TextColumn("Descrizione", width="medium"),
-                                 "importo": st.column_config.NumberColumn("Importo €", format="%.2f"),
+                                 "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
                                  "metodo": st.column_config.SelectboxColumn(
                                      "Metodo", options=[x["nome"] for x in _metodi(False)] + ["Conto Mediobanca"]),
                                  "categoria": st.column_config.SelectboxColumn("Categoria", options=cats),

@@ -91,6 +91,49 @@ def cambi_bce() -> dict:
     return salvati
 
 
+_URL_BCE_STORICO = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.zip"
+_STORICO_CACHE: dict = {}
+
+
+def _cambi_storici() -> pd.DataFrame:
+    """Cambi BCE giornalieri dal 1999 (file ufficiale), scaricati al massimo una volta al giorno."""
+    if "df" in _STORICO_CACHE and _STORICO_CACHE.get("giorno") == date.today():
+        return _STORICO_CACHE["df"]
+    f = _file_cambi().with_name("cambi_storici.csv")
+    vecchio = not f.exists() or datetime.fromtimestamp(f.stat().st_mtime).date() < date.today()
+    if vecchio:
+        try:
+            import io
+            import zipfile
+            with urllib.request.urlopen(_URL_BCE_STORICO, timeout=15) as r:
+                z = zipfile.ZipFile(io.BytesIO(r.read()))
+            f.write_bytes(z.read(z.namelist()[0]))
+        except Exception:
+            pass
+    try:
+        df = pd.read_csv(f)
+        df["Date"] = pd.to_datetime(df["Date"]).dt.date
+        df = df.set_index("Date").sort_index()
+    except Exception:
+        df = pd.DataFrame()
+    _STORICO_CACHE.update(df=df, giorno=date.today())
+    return df
+
+
+def tasso_del_giorno(valuta: str, giorno: date) -> float | None:
+    """Cambio BCE (unità di valuta per 1 €) del giorno indicato o dell'ultimo giorno lavorativo prima;
+    se lo storico non è disponibile usa il cambio di oggi."""
+    if valuta == "EUR":
+        return 1.0
+    df = _cambi_storici()
+    if not df.empty and valuta in df.columns:
+        serie = df[valuta].dropna()
+        serie = serie[serie.index <= giorno]
+        if len(serie):
+            return float(serie.iloc[-1])
+    return tasso(valuta)[0]
+
+
 def tasso(valuta: str) -> tuple[float | None, str | None]:
     if valuta == "EUR":
         return 1.0, None
@@ -438,7 +481,7 @@ def _aggiorna() -> None:
                              column_config={"Tipo": st.column_config.SelectboxColumn("Tipo", options=VOCI,
                                                                                      required=True),
                                             "Dettaglio": st.column_config.TextColumn("Dettaglio (facoltativo)"),
-                                            "Importo": st.column_config.NumberColumn("Importo", format="%.2f"),
+                                            "Importo": st.column_config.NumberColumn("Importo", format="localized", step=0.01),
                                             "Valuta": st.column_config.SelectboxColumn("Valuta", options=VALUTE,
                                                                                        default="EUR", width="small")})
     tabella["Valuta"] = tabella["Valuta"].fillna("EUR")
