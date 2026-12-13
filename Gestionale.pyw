@@ -147,8 +147,24 @@ def con_schermata_avvio(lavoro) -> None:
     root.mainloop()
 
 
+def url_online() -> str | None:
+    """Se esiste versione_online.txt, il collegamento apre la versione online invece di quella sul PC."""
+    f = BASE / "versione_online.txt"
+    try:
+        url = f.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        return url if url.startswith("https://") else None
+    except (OSError, IndexError):
+        return None
+
+
 def main() -> None:
+    global URL
     os.chdir(BASE)
+    online = url_online()
+    if online:                 # l'app ora vive online: niente server sul PC
+        URL = online
+        apri_finestra()
+        return
     if server_attivo():
         apri_finestra()
         return

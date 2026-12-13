@@ -94,7 +94,10 @@ function impostaValore(v) {
 let ultimaAltezza = 0;
 function aggiornaAltezza() {
   const app = document.getElementById("app");
-  const h = Math.min(Math.ceil(app.getBoundingClientRect().height) + 6, (DATI && DATI.altezza) || 900);
+  // Su schermi stretti (telefono) niente riquadro con scorrimento interno: la mappa è alta quanto
+  // tutta la cantina e si scorre la pagina col dito. Su PC resta il riquadro di altezza fissa.
+  const limite = window.innerWidth < 760 ? 100000 : ((DATI && DATI.altezza) || 900);
+  const h = Math.min(Math.ceil(app.getBoundingClientRect().height) + 6, limite);
   if (Math.abs(h - ultimaAltezza) > 1) {
     ultimaAltezza = h;
     invia("streamlit:setFrameHeight", { height: h });

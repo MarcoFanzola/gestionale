@@ -24,9 +24,15 @@ from pathlib import Path
 
 import streamlit as st
 
+import database as db
+
+if not hasattr(db, "DATA_DIR"):
+    # Il server era stato avviato con una versione precedente di database.py: la ricarico
+    # (succede se si aggiornano i file mentre l'app è aperta).
+    importlib.reload(db)
+
 import accesso
 import archivio_dati
-import database as db
 import inbox
 
 _ASSETS = Path(__file__).resolve().parent / "assets"
@@ -36,13 +42,21 @@ st.set_page_config(
     page_title="Gestionale personale",
     page_icon=str(_ICONA) if _ICONA.exists() else "🗂️",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",   # aperto su PC, chiuso sul telefono
 )
 
 PAGINA_INBOX = "__inbox__"
 
 # Versione online: accesso con Google riservato alle email autorizzate (sul PC non fa nulla)
 accesso.richiedi_accesso(_ICONA)
+
+# Sul PC, dopo il trasferimento online: questa è solo una copia d'archivio
+_FILE_ONLINE = db.BASE_DIR / "versione_online.txt"
+if not db.IN_CLOUD and _FILE_ONLINE.exists():
+    _url = (_FILE_ONLINE.read_text(encoding="utf-8").strip().splitlines() or [""])[0].strip()
+    st.error(f"### ⚠️ Questa è la vecchia copia d'archivio sul PC\n"
+             f"I dati aggiornati sono nella **versione online**: [{_url}]({_url}). "
+             "Le modifiche fatte qui **non** arrivano online.")
 
 
 # --------------------------------------------------------------------------
