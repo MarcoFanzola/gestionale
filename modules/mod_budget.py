@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 import database as db
+from modules import _pat_banche as banche
 from modules import _pat_patrimonio as patrimonio
 from modules import _pat_regole as regole
 
@@ -598,28 +599,63 @@ def esporta_excel(df: pd.DataFrame) -> bytes:
 
 def sezione_import_export(df: pd.DataFrame) -> None:
     st.markdown("##### 📥 Importa movimenti da Excel")
-    st.caption("Colonne richieste: **Data, Descrizione, Importo, Metodo**; facoltative **Categoria** e **Note**. "
-               "Se manca la categoria la propongo io in base alle spese passate. I movimenti già presenti "
-               "(stessa data, descrizione, importo e metodo) vengono saltati, quindi puoi reimportare lo stesso "
-               "file senza creare doppioni.")
-    file = st.file_uploader("File Excel", type=["xlsx", "xls"], key=f"pie_file_{st.session_state.get('pie_v', 0)}")
+    st.caption("Puoi caricare:\n"
+               "- l'**export dei movimenti del conto Fineco** (.xlsx, così come lo scarichi dal sito): vengono "
+               "importate le **entrate** con la categoria già proposta (stipendio, dividendi e cedole, rimborsi, "
+               "giroconti dai tuoi altri conti);\n"
+               "- un **Excel tuo** con le colonne **Data, Descrizione, Importo, Metodo** (facoltative **Categoria** "
+               "e **Note**).\n\n"
+               "I movimenti già presenti (stessa data, descrizione, importo e conto) vengono saltati: puoi "
+               "reimportare file che si sovrappongono senza creare doppioni.")
+    v = st.session_state.get("pie_v", 0)
+    file = st.file_uploader("File Excel", type=["xlsx", "xls"], key=f"pie_file_{v}")
     if file:
+        info = {}
         try:
-            nuovi = leggi_file_movimenti(file)
+            if banche.e_fineco_movimenti(file):
+                nuovi, info = banche.leggi_fineco_movimenti(file)
+            else:
+                file.seek(0)
+                nuovi = leggi_file_movimenti(file)
         except Exception as e:
             st.error(f"Non riesco a leggere il file: {e}")
             return
-        st.success(f"Letti **{len(nuovi)}** movimenti dal {nuovi['data'].min():%d/%m/%Y} "
-                   f"al {nuovi['data'].max():%d/%m/%Y} · totale {_euro(nuovi['importo'].sum())}")
-        anteprima = nuovi.head(200).copy()
-        st.dataframe(anteprima, hide_index=True, width="stretch", height=260,
-                     column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                    "importo": st.column_config.NumberColumn("Importo €", format="%.2f")})
+        if nuovi.empty:
+            st.warning("Nel file non ho trovato movimenti da importare.")
+            return
+        testo = (f"Letti **{len(nuovi)}** movimenti dal {nuovi['data'].min():%d/%m/%Y} "
+                 f"al {nuovi['data'].max():%d/%m/%Y}")
+        if info.get("banca"):
+            testo = f"**{info['banca']}** · " + testo.replace("movimenti", "entrate") + \
+                    f" · totale {_euro(nuovi['importo'].sum())}"
+        st.success(testo)
+        if info.get("uscite_ignorate"):
+            st.caption(f"Le {info['uscite_ignorate']} uscite del file non vengono importate: serviranno al "
+                       "controllo incrociato con le spese che hai già registrato (in preparazione).")
+        if info.get("banca"):
+            riep = nuovi.groupby("categoria")["importo"].agg(["count", "sum"]).sort_values("sum", ascending=False)
+            st.markdown(" · ".join(f"{c}: **{_euro(r['sum'])}** ({int(r['count'])})" for c, r in riep.iterrows()))
+        st.caption("Controlla le categorie proposte: puoi cambiarle qui prima di importare.")
+        tutte = [c["nome"] for c in _categorie(False)]
+        nuovi = st.data_editor(
+            nuovi, hide_index=True, width="stretch", height=320, key=f"pie_prev_{v}",
+            disabled=["data", "metodo"],
+            column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                           "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                           "importo": st.column_config.NumberColumn("Importo €", format="%.2f"),
+                           "metodo": "Conto / metodo",
+                           "categoria": st.column_config.SelectboxColumn("Categoria", options=tutte, required=True),
+                           "note": "Note"})
         if st.button(f"⬆️ Importa {len(nuovi)} movimenti", type="primary"):
             db.backup(f"prima_import_spese_{datetime.now():%Y%m%d_%H%M}.db")
-            n, saltati = importa_movimenti(nuovi)
+            with db.connessione() as conn:
+                for nome in set(nuovi["metodo"]) - set(_ids("pat_metodi")):
+                    tipo = "Conto" if nome.lower().startswith("conto") else "Altro"
+                    conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?,?,50,1)",
+                                 (nome, tipo))
+            n, saltati = importa_movimenti(nuovi, "estratto " + info["banca"] if info.get("banca") else "import")
             _flash(f"Importati {n} movimenti" + (f" ({saltati} già presenti, saltati)" if saltati else "") + ".", "📥")
-            st.session_state["pie_v"] = st.session_state.get("pie_v", 0) + 1
+            st.session_state["pie_v"] = v + 1
             st.rerun()
     st.divider()
     st.markdown("##### 📤 Esporta tutti i movimenti")
