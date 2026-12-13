@@ -1650,8 +1650,10 @@ def sezione_mappa() -> None:
         dati = _dati_mappa(cid, zoom)
         dati["mostra_stoccaggio"] = solo in (None, stocc)
         dati["mostra_fuori"] = solo != stocc          # con un ripiano scelto restano visibili, per metterle lì
-        if solo and solo != FUORI:                    # "Fuori cantina" = elenco + tutti i ripiani
+        if solo:                                      # "Fuori cantina" = solo l'elenco delle bottiglie fuori
             dati["ripiani"] = [r for r in dati["ripiani"] if r["nome"] == solo]
+        if solo == FUORI and not dati["fuori"]:
+            st.info("Nessuna bottiglia fuori cantina.")
         if dati["fuori"]:
             st.caption(f"🚪 {len(dati['fuori'])} bottiglie fuori cantina / da posizionare (in alto nella mappa): "
                        "clic su una per selezionarla e poi clic sul posto dove metterla, oppure trascinala. "
