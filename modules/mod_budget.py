@@ -12,6 +12,7 @@ import streamlit as st
 
 import database as db
 from modules import _pat_banche as banche
+from modules import _pat_controllo as controllo
 from modules import _pat_patrimonio as patrimonio
 from modules import _pat_regole as regole
 
@@ -42,6 +43,7 @@ CATEGORIE_INIZIALI = [  # nome, tipo, icona
     ("Regali e donazioni", "Spesa corrente", "🎁"),
     ("Assicurazioni", "Spesa corrente", "🛡️"),
     ("Contanti", "Spesa corrente", "💵"),
+    ("Commissioni bancarie", "Spesa corrente", "🏦"),
     ("Altro", "Spesa corrente", "📦"),
     ("Tasse e imposte", "Tasse", "🏛️"),
     ("Investimenti", "Investimento", "📈"),
@@ -95,9 +97,10 @@ CREATE INDEX IF NOT EXISTS idx_pat_mov_data ON pat_movimenti(data);
 def init_db(conn):
     conn.executescript(SCHEMA)
     patrimonio.init_db(conn)
-    if not conn.execute("SELECT COUNT(*) FROM pat_categorie").fetchone()[0]:
-        conn.executemany("INSERT INTO pat_categorie (nome, tipo, icona, ordine) VALUES (?,?,?,?)",
-                         [(n, t, i, k) for k, (n, t, i) in enumerate(CATEGORIE_INIZIALI)])
+    # categorie iniziali (anche quelle aggiunte dopo la prima installazione)
+    esistenti = {r[0] for r in conn.execute("SELECT nome FROM pat_categorie")}
+    conn.executemany("INSERT INTO pat_categorie (nome, tipo, icona, ordine) VALUES (?,?,?,?)",
+                     [(n, t, i, k) for k, (n, t, i) in enumerate(CATEGORIE_INIZIALI) if n not in esistenti])
     if not conn.execute("SELECT COUNT(*) FROM pat_metodi").fetchone()[0]:
         conn.executemany("INSERT INTO pat_metodi (nome, tipo, attivo, ordine) VALUES (?,?,?,?)",
                          [(n, t, a, k) for k, (n, t, a) in enumerate(METODI_INIZIALI)])
@@ -149,11 +152,18 @@ def suggerisci_categoria(descrizione: str) -> str | None:
     chiave = esercente(descrizione)
     if not chiave:
         return None
-    righe = db.leggi("""SELECT c.nome FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
-                        WHERE upper(m.descrizione)=? OR upper(m.descrizione) LIKE ?
-                        ORDER BY m.data DESC LIMIT 50""", (chiave, chiave + " - %"))
-    if righe:
-        return Counter(r["nome"] for r in righe).most_common(1)[0][0]
+    # prova con l'esercente intero, poi togliendo una parola alla volta dalla fine
+    # (es. "COLLE SAN GIUSEPPE ALSENO" -> "COLLE SAN GIUSEPPE"), escluse le entrate
+    parole = chiave.split()
+    for n in range(len(parole), 0, -1):
+        prova = " ".join(parole[:n])
+        if len(prova) < 4:
+            break
+        righe = db.leggi("""SELECT c.nome FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
+                            WHERE c.tipo != 'Entrata' AND (upper(m.descrizione)=? OR upper(m.descrizione) LIKE ?)
+                            ORDER BY m.data DESC LIMIT 50""", (prova, prova + " %"))
+        if righe:
+            return Counter(r["nome"] for r in righe).most_common(1)[0][0]
     return regole.categoria_da_regole(descrizione)
 
 
@@ -667,6 +677,113 @@ def sezione_import_export(df: pd.DataFrame) -> None:
 
 
 # ==========================================================================
+# Sezione: controllo incrociato con gli estratti
+# ==========================================================================
+def _riga_app(r) -> str:
+    return f"{r['data']:%d/%m} {r['descrizione']} · {_euro(r['importo'])} ({r['metodo']})"
+
+
+def sezione_controllo(df: pd.DataFrame) -> None:
+    st.caption("Carica gli estratti scaricati dalla banca: **carta Fineco** (estratti mensili e movimenti del "
+               "mese, .xlsx), **conto Fineco** (movimenti, .xlsx), **conto Mediobanca** (lista movimenti, .csv). "
+               "Puoi caricarne tanti insieme. L'app li confronta con i movimenti già registrati (stesso importo, "
+               "data entro una settimana) e ti mostra cosa manca. Giroconti tra i tuoi conti e saldo mensile della carta "
+               "non vengono contati.")
+    v = st.session_state.get("pc_v", 0)
+    files = st.file_uploader("Estratti", type=["xlsx", "xls", "csv"], accept_multiple_files=True,
+                             key=f"pc_files_{v}")
+    if not files:
+        return
+    banca, ignoti = controllo.leggi_estratti(files)
+    if ignoti:
+        st.warning("File non riconosciuti: " + ", ".join(ignoti))
+    if not banca:
+        return
+    ris = controllo.abbina(banca, df)
+    if not ris["periodo"]:
+        st.info("Negli estratti ci sono solo giroconti o movimenti annullati.")
+        return
+    ini, fin = ris["periodo"]
+    fonti = sorted({m.fonte for m in banca})
+    st.markdown(f"**{', '.join(fonti)}** · dal {ini:%d/%m/%Y} al {fin:%d/%m/%Y}")
+    c = st.columns(4)
+    c[0].metric("✅ Abbinati", len(ris["abbinati"]) + len(ris["differenze"]))
+    c[1].metric("➕ Da aggiungere", len(ris["mancanti"]),
+                _euro(sum(m.importo for m in ris["mancanti"])) if ris["mancanti"] else None, delta_color="off")
+    c[2].metric("❓ Solo nell'app", len(ris["solo_app"]),
+                _euro(ris["solo_app"]["importo"].sum()) if len(ris["solo_app"]) else None, delta_color="off")
+    c[3].metric("⏭️ Non conteggiati", len(ris["esclusi"]), help="Giroconti, saldo della carta, addebiti stornati")
+
+    if ris["mancanti"]:
+        st.markdown("##### ➕ Negli estratti ma non nell'app")
+        st.caption("Spunta quelli da aggiungere e controlla descrizione e categoria. Gli importi negativi sono "
+                   "rimborsi/storni e vengono aggiunti come entrate.")
+        cats = [x["nome"] for x in _categorie(False)]
+        righe = []
+        for m in ris["mancanti"]:
+            cat = m.categoria or suggerisci_categoria(m.descrizione) or "Altro"
+            if m.importo < 0:
+                cat = "Rimborsi"
+            righe.append({"aggiungi": True, "data": m.data, "descrizione": m.descrizione or m.testo[:70].upper(),
+                          "importo": round(abs(m.importo), 2), "metodo": m.metodo, "categoria": cat,
+                          "da_banca": m.testo[:120]})
+        tab = st.data_editor(pd.DataFrame(righe), hide_index=True, width="stretch", key=f"pc_tab_{v}",
+                             disabled=["data", "da_banca"],
+                             column_config={
+                                 "aggiungi": st.column_config.CheckboxColumn("➕", width="small"),
+                                 "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                                 "descrizione": st.column_config.TextColumn("Descrizione", width="medium"),
+                                 "importo": st.column_config.NumberColumn("Importo €", format="%.2f"),
+                                 "metodo": st.column_config.SelectboxColumn(
+                                     "Metodo", options=[x["nome"] for x in _metodi(False)] + ["Conto Mediobanca"]),
+                                 "categoria": st.column_config.SelectboxColumn("Categoria", options=cats),
+                                 "da_banca": st.column_config.TextColumn("Testo della banca", width="medium")})
+        scelti = tab[tab["aggiungi"]]
+        if st.button(f"➕ Aggiungi {len(scelti)} movimenti", type="primary", disabled=scelti.empty):
+            db.backup(f"prima_controllo_{datetime.now():%Y%m%d_%H%M}.db")
+            with db.connessione() as conn:
+                for nome in set(scelti["metodo"]) - set(_ids("pat_metodi")):
+                    conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?,?,50,1)",
+                                 (nome, "Conto" if nome.lower().startswith("conto") else "Altro"))
+            da_importare = scelti.assign(note="Aggiunto dal controllo incrociato")[
+                ["data", "descrizione", "importo", "metodo", "categoria", "note"]]
+            n, saltati = importa_movimenti(da_importare, "controllo estratti")
+            _flash(f"Aggiunti {n} movimenti.", "➕")
+            st.session_state["pc_v"] = v + 1
+            st.rerun()
+
+    if ris["differenze"]:
+        with st.expander(f"⚖️ Abbinati con una piccola differenza d'importo ({len(ris['differenze'])})",
+                         expanded=True):
+            st.caption("Di solito commissioni sui pagamenti in valuta o importi arrotondati. Se vuoi, correggi "
+                       "l'importo dalla sezione 📋 Movimenti.")
+            st.dataframe(pd.DataFrame([{"Data": m.data.strftime("%d/%m/%Y"), "Estratto": m.testo[:60],
+                                        "Importo estratto": _euro(m.importo), "Nell'app": _riga_app(r),
+                                        "Differenza": _euro(m.importo - r["importo"])}
+                                       for m, r in ris["differenze"]]), hide_index=True, width="stretch")
+
+    if len(ris["solo_app"]):
+        with st.expander(f"❓ Nell'app ma non negli estratti ({len(ris['solo_app'])})", expanded=True):
+            st.caption("Movimenti registrati con " + ", ".join(sorted(ris["metodi"])) +
+                       " nel periodo, che negli estratti non trovo. Controlla importo, data o metodo di pagamento: "
+                       "potrebbero essere stati pagati con un'altra carta o essere un errore di battitura.")
+            vista = ris["solo_app"][["data", "descrizione", "importo", "metodo", "categoria"]].copy()
+            vista["data"] = vista["data"].dt.strftime("%d/%m/%Y")
+            vista["importo"] = vista["importo"].map(_euro)
+            st.dataframe(vista, hide_index=True, width="stretch")
+
+    with st.expander(f"✅ Abbinati ({len(ris['abbinati'])})"):
+        st.dataframe(pd.DataFrame([{"Data": m.data.strftime("%d/%m/%Y"), "Estratto": m.testo[:60],
+                                    "Importo": _euro(m.importo), "Nell'app": _riga_app(r)}
+                                   for m, r in ris["abbinati"]]), hide_index=True, width="stretch")
+    if ris["esclusi"]:
+        with st.expander(f"⏭️ Non conteggiati ({len(ris['esclusi'])})"):
+            st.dataframe(pd.DataFrame([{"Data": m.data.strftime("%d/%m/%Y"), "Estratto": m.testo[:70],
+                                        "Importo": _euro(m.importo), "Motivo": m.escluso}
+                                       for m in ris["esclusi"]]), hide_index=True, width="stretch")
+
+
+# ==========================================================================
 # Contesto per l'Assistente AI
 # ==========================================================================
 def contesto_ai() -> str:
@@ -696,7 +813,7 @@ def contesto_ai() -> str:
 # Entry point
 # ==========================================================================
 SEZIONI = ["➕ Nuovo movimento", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue",
-           "🏦 Patrimonio", "⚙️ Categorie e metodi", "📥 Importa / Esporta"]
+           "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi", "📥 Importa / Esporta"]
 
 
 def render():
@@ -720,6 +837,8 @@ def render():
     elif sezione == SEZIONI[4]:
         patrimonio.sezione_patrimonio()
     elif sezione == SEZIONI[5]:
+        sezione_controllo(df)
+    elif sezione == SEZIONI[6]:
         sezione_impostazioni()
     else:
         sezione_import_export(df)

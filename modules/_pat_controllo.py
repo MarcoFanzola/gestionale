@@ -1,0 +1,292 @@
+"""Controllo incrociato: confronta i movimenti degli estratti (carta e conto) con quelli già
+registrati nell'app, propone di aggiungere quelli mancanti e classifica investimenti, tasse,
+commissioni e giroconti.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+
+import pandas as pd
+
+from modules import _pat_banche as banche
+
+TOLLERANZA_GIORNI = 7
+
+
+@dataclass
+class MovBanca:
+    data: date
+    testo: str                 # descrizione originale della banca
+    importo: float             # > 0 uscita, < 0 entrata / storno
+    fonte: str                 # es. "Carta Fineco", "Conto Fineco"
+    metodo: str                # metodo dell'app da usare se viene aggiunto
+    metodi_match: tuple        # metodi dell'app con cui abbinarlo di preferenza
+    descrizione: str = ""      # descrizione proposta per l'app
+    categoria: str | None = None
+    escluso: str | None = None  # motivo per cui non va confrontato (giroconto, saldo carta…)
+    extra: dict = field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------
+# Lettura degli estratti
+# --------------------------------------------------------------------------
+_PAESE = re.compile(r"\s+[A-Z]{3}$")
+
+
+def _pulisci_esercente(testo: str) -> str:
+    t = re.sub(r"\s+", " ", str(testo)).strip()
+    t = _PAESE.sub("", t)                                    # "… Amsterdam NLD" -> "… Amsterdam"
+    if re.match(r"amazon", t, re.I):
+        return "AMAZON"
+    t = re.sub(r"^(SumUp|Sum|SP)\s*\*?\s+|^(SumUp|Sum)\*", "", t, flags=re.I)
+    t = re.sub(r"\*[A-Z0-9]{6,}", "", t)                      # codici d'ordine
+    return t.upper().strip()[:70]
+
+
+def e_carta_fineco(file) -> bool:
+    try:
+        file.seek(0)
+        testa = pd.read_excel(file, header=None, nrows=12)
+        file.seek(0)
+    except Exception:
+        return False
+    return "Intestatario carta" in {str(c).strip() for c in testa.values.ravel()}
+
+
+def leggi_carta_fineco(file) -> list[MovBanca]:
+    file.seek(0)
+    grezzo = pd.read_excel(file, header=None)
+    riga = grezzo.index[grezzo[0].astype(str).str.strip() == "Intestatario carta"][0]
+    file.seek(0)
+    df = pd.read_excel(file, header=riga)
+    df = df[df["Importo"].notna() & pd.to_datetime(df["Data operazione"], errors="coerce").notna()]
+    out = []
+    for _, r in df.iterrows():
+        testo = str(r["Descrizione"])
+        prelievo = str(r.get("Tipo operazione", "")).lower() == "prelievo" or testo.lower().startswith("prelevamento")
+        m = MovBanca(data=pd.to_datetime(r["Data operazione"]).date(), testo=testo, importo=-float(r["Importo"]),
+                     fonte="Carta Fineco", metodo="Bancomat" if prelievo else "Carta Fineco",
+                     metodi_match=("Bancomat", "Carta Fineco") if prelievo else ("Carta Fineco",))
+        if prelievo:
+            m.descrizione, m.categoria = "PRELIEVO", "Contanti"
+        else:
+            m.descrizione = _pulisci_esercente(testo)
+        out.append(m)
+    return out
+
+
+def leggi_conto_fineco(file) -> list[MovBanca]:
+    """Uscite del conto Fineco (le entrate si importano dalla sezione Importa)."""
+    file.seek(0)
+    grezzo = pd.read_excel(file, header=None)
+    riga = grezzo.index[grezzo[0].astype(str).str.strip() == "Data_Operazione"][0]
+    file.seek(0)
+    df = pd.read_excel(file, header=riga)
+    df = df[pd.to_numeric(df["Uscite"], errors="coerce").fillna(0) != 0]
+    out = []
+    for _, r in df.iterrows():
+        tipo = re.sub(r"\s+", " ", str(r["Descrizione"])).strip()
+        completa = re.sub(r"\s+", " ", str(r.get("Descrizione_Completa", ""))).strip()
+        m = MovBanca(data=pd.to_datetime(r["Data_Operazione"]).date(), testo=f"{tipo} · {completa}",
+                     importo=-float(r["Uscite"]), fonte="Conto Fineco", metodo="Bonifico",
+                     metodi_match=("Bonifico", "Conto Fineco"))
+        _classifica_conto(m, tipo, completa)
+        out.append(m)
+    return out
+
+
+def _beneficiario(completa: str) -> str:
+    m = re.search(r"Beneficiario\s*:\s*(.+?)\s+IBAN", completa, re.I)
+    return re.sub(r"\s+", " ", m[1]).strip() if m else ""
+
+
+def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
+    t = tipo.lower()
+    if t.startswith("utilizzo carta di credito"):
+        m.escluso = "Saldo mensile della carta di credito: il dettaglio è nell'estratto della carta"
+    elif t.startswith("prelievo"):
+        m.descrizione, m.categoria = "PRELIEVO", "Contanti"
+        m.metodo, m.metodi_match = "Bancomat", ("Bancomat", "Carta Fineco")
+        m.extra["prelievo"] = True
+    elif t.startswith("bonifico") or t.startswith("giroconto"):
+        benef = _beneficiario(completa)
+        if benef and banche._e_titolare(benef):
+            m.escluso = "Giroconto verso un tuo altro conto"
+        else:
+            m.descrizione = (benef or "BONIFICO").upper()
+    elif "delega f24" in t or t.startswith("ritenuta") or "imposta" in t or "bollo" in t:
+        m.descrizione = (tipo if "f24" in t else f"{tipo} - {completa[:40]}").upper()
+        m.categoria = "Tasse e imposte"
+    elif t.startswith("sottoscrizione") or t.startswith("acquisto") or "pac" in t.split():
+        m.descrizione, m.categoria = f"{tipo} - {completa[:45]}".upper(), "Investimenti"
+    elif t.startswith("commissioni") or t.startswith("canone"):
+        m.descrizione, m.categoria = (completa or tipo).upper()[:70], "Commissioni bancarie"
+    elif "assicurazione" in t:
+        m.descrizione, m.categoria = f"{tipo} - {completa[:40]}".upper(), "Assicurazioni"
+    elif "sepa direct debit" in t:
+        creditore = re.split(r"\s+Addeb", completa, maxsplit=1)[0]
+        m.descrizione = re.sub(r"\s+(S\.a\.r\.l\.|et Cie|S\.C\.A).*$", "", creditore, flags=re.I).upper()[:60]
+    else:
+        m.descrizione = f"{tipo} - {completa[:45]}".upper()
+
+
+def e_conto_mediobanca(file) -> bool:
+    try:
+        file.seek(0)
+        prima = file.read(300)
+        file.seek(0)
+    except Exception:
+        return False
+    if isinstance(prima, bytes):
+        prima = prima.decode("utf-8", "ignore")
+    return prima.lstrip("﻿").startswith("Data contabile;Data valuta;Tipologia")
+
+
+def leggi_conto_mediobanca(file) -> list[MovBanca]:
+    file.seek(0)
+    df = pd.read_csv(file, sep=";", dtype=str)
+    out = []
+    for _, r in df.dropna(subset=["Data contabile"]).iterrows():
+        entrata = banche_num(r.get("Entrate"))
+        uscita = banche_num(r.get("Uscite"))
+        importo = uscita if uscita else -entrata        # > 0 uscita, < 0 entrata
+        testo = re.sub(r"\s+", " ", str(r["Tipologia"])).strip()
+        m = MovBanca(data=pd.to_datetime(r["Data contabile"], dayfirst=True).date(), testo=testo, importo=importo,
+                     fonte="Conto Mediobanca", metodo="Conto Mediobanca",
+                     metodi_match=("Conto Mediobanca", "Bonifico"))
+        tl = testo.lower()
+        if "fanzola marco" in tl.replace("  ", " ") and ("bonif" in tl or "girofondi" in tl):
+            m.escluso = "Giroconto da/verso un tuo altro conto"
+        elif tl.startswith("titoli - sott") or "acquisto" in tl or "pac" in tl.split():
+            nome = testo.split(" - ")[-1].strip()
+            m.descrizione, m.categoria = f"SOTTOSCRIZIONE - {nome}".upper()[:70], "Investimenti"
+        elif "imposta" in tl or "bollo" in tl or "ritenuta" in tl or "f24" in tl:
+            m.descrizione, m.categoria = testo.upper()[:70], "Tasse e imposte"
+        elif "commission" in tl or "canone" in tl or "spese" in tl:
+            m.descrizione, m.categoria = testo.upper()[:70], "Commissioni bancarie"
+        else:
+            m.descrizione = testo.upper()[:70]
+        out.append(m)
+    return out
+
+
+def banche_num(x) -> float:
+    if x is None or (isinstance(x, float) and pd.isna(x)) or not str(x).strip():
+        return 0.0
+    return abs(float(str(x).strip().replace(".", "").replace(",", ".")))
+
+
+def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
+    """Riconosce ogni file e ritorna i movimenti; secondo valore = nomi dei file non riconosciuti."""
+    movimenti, ignoti = [], []
+    for f in files:
+        try:
+            if e_carta_fineco(f):
+                movimenti += leggi_carta_fineco(f)
+            elif banche.e_fineco_movimenti(f):
+                movimenti += leggi_conto_fineco(f)
+            elif e_conto_mediobanca(f):
+                movimenti += leggi_conto_mediobanca(f)
+            else:
+                ignoti.append(f.name)
+        except Exception as e:
+            ignoti.append(f"{f.name} ({e})")
+    # stessi movimenti presenti in più file (es. due export che si sovrappongono)
+    visti, unici = set(), []
+    for m in movimenti:
+        chiave = (m.fonte, m.data, round(m.importo, 2), m.testo)
+        if chiave not in visti:
+            visti.add(chiave)
+            unici.append(m)
+    # i prelievi bancomat compaiono sia nella carta sia nel conto: ne tengo uno solo
+    prelievi_carta = [m for m in unici if m.fonte == "Carta Fineco" and m.categoria == "Contanti"]
+    finali = []
+    for m in unici:
+        if m.extra.get("prelievo") and any(abs(p.importo - m.importo) < 0.01 and abs((p.data - m.data).days) <= 4
+                                           for p in prelievi_carta):
+            continue
+        finali.append(m)
+    _annulla_storni(finali)
+    return finali, ignoti
+
+
+def _annulla_storni(movimenti: list[MovBanca]) -> None:
+    """Un addebito e il suo storno (stesso importo, segno opposto, stessa fonte, entro 40 giorni) si annullano."""
+    negativi = [m for m in movimenti if m.importo < 0 and not m.escluso]
+    for n in negativi:
+        for p in movimenti:
+            if (p.importo > 0 and not p.escluso and p.fonte == n.fonte and abs(p.importo + n.importo) < 0.01
+                    and abs((p.data - n.data).days) <= 40):
+                p.escluso = n.escluso = "Addebito e storno dello stesso importo: si annullano"
+                break
+
+
+# --------------------------------------------------------------------------
+# Abbinamento con i movimenti dell'app
+# --------------------------------------------------------------------------
+def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
+    """app: DataFrame con id, data (datetime), descrizione, importo, metodo, tipo.
+    Ritorna dict con: abbinati, differenze, mancanti, solo_app, esclusi, periodo, metodi."""
+    attivi = [m for m in banca if not m.escluso]
+    esclusi = [m for m in banca if m.escluso]
+    if not attivi:
+        return {"abbinati": [], "differenze": [], "mancanti": [], "solo_app": app.iloc[0:0], "esclusi": esclusi,
+                "periodo": None, "metodi": set()}
+    inizio, fine = min(m.data for m in attivi), max(m.data for m in attivi)
+    metodi = {x for m in attivi for x in m.metodi_match}
+    a = app.copy()
+    a["giorno"] = a["data"].dt.date
+    a = a[(a["giorno"] >= inizio - timedelta(days=TOLLERANZA_GIORNI)) &
+          (a["giorno"] <= fine + timedelta(days=TOLLERANZA_GIORNI))]
+    a["segno"] = a["tipo"].map(lambda t: -1 if t == "Entrata" else 1)
+    a["netto"] = a["importo"] * a["segno"]
+    liberi = set(a.index)
+    abbinati, differenze, restanti = [], [], []
+
+    def migliore(m: MovBanca, tolleranza: float, giorni: int):
+        cand = a.loc[list(liberi)]
+        cand = cand[(cand["netto"] - m.importo).abs() <= tolleranza]
+        cand = cand[cand["giorno"].map(lambda d: abs((d - m.data).days) <= giorni)]
+        if cand.empty:
+            return None
+        punteggio = (cand["giorno"].map(lambda d: abs((d - m.data).days))
+                     + (~cand["metodo"].isin(m.metodi_match)) * 3
+                     + (cand["netto"] - m.importo).abs())
+        return punteggio.idxmin()
+
+    for m in sorted(attivi, key=lambda x: x.data):            # 1° giro: stesso importo
+        k = migliore(m, 0.015, TOLLERANZA_GIORNI)
+        if k is None:
+            restanti.append(m)
+        else:
+            liberi.discard(k)
+            abbinati.append((m, a.loc[k]))
+    mancanti = []
+    for m in restanti:                                         # 2° giro: piccole differenze (cambi, commissioni)
+        k = None
+        if m.importo > 10 and (m.categoria in (None, "Contanti")):
+            k = migliore(m, max(0.6, m.importo * 0.03), 3)
+            if k is not None and (a.at[k, "metodo"] not in m.metodi_match or a.at[k, "netto"] <= 0):
+                k = None
+        if k is None:
+            mancanti.append(m)
+        else:
+            liberi.discard(k)
+            differenze.append((m, a.loc[k]))
+    # periodo coperto da ogni estratto, per metodo di pagamento
+    coperture = {}
+    for m in banca:
+        for metodo in m.metodi_match:
+            ini, fin = coperture.get((m.fonte, metodo), (m.data, m.data))
+            coperture[(m.fonte, metodo)] = (min(ini, m.data), max(fin, m.data))
+
+    def coperto(k) -> bool:
+        giorno, metodo = a.at[k, "giorno"], a.at[k, "metodo"]
+        return any(met == metodo and ini <= giorno <= fin for (_, met), (ini, fin) in coperture.items())
+
+    # le entrate dei conti si importano a parte: qui si controllano solo le uscite
+    solo_app = a.loc[[k for k in liberi if a.at[k, "netto"] > 0 and coperto(k)]].sort_values("data")
+    return {"abbinati": abbinati, "differenze": differenze, "mancanti": mancanti, "solo_app": solo_app,
+            "esclusi": esclusi, "periodo": (inizio, fine), "metodi": metodi}
