@@ -193,12 +193,12 @@ GIORNI_DOPPIONE = 3
 
 def possibili_doppioni(nuovi: pd.DataFrame) -> list[str | None]:
     """Per ogni riga di `nuovi` (colonne data, importo, categoria) cerca un movimento già registrato con lo
-    stesso importo, lo stesso verso (entrata/uscita) e data entro 3 giorni, anche se descrizione o metodo
+    stesso importo, lo stesso tipo (spesa, tassa, investimento, entrata…) e data entro 3 giorni, anche se descrizione o metodo
     sono diversi. Ogni movimento esistente può 'coprire' una sola riga nuova."""
     if nuovi.empty:
         return []
     tipi = {c["nome"]: c["tipo"] for c in _categorie(False)}
-    esistenti = db.leggi_df("""SELECT m.id, m.data, m.descrizione, m.importo, c.tipo, me.nome AS metodo
+    esistenti = db.leggi_df("""SELECT m.id, m.data, m.descrizione, m.importo, c.tipo AS tipo_cat, me.nome AS metodo
                                FROM pat_movimenti m LEFT JOIN pat_categorie c ON c.id=m.categoria_id
                                LEFT JOIN pat_metodi me ON me.id=m.metodo_id
                                WHERE m.data BETWEEN ? AND ?""",
@@ -207,13 +207,13 @@ def possibili_doppioni(nuovi: pd.DataFrame) -> list[str | None]:
     # indice per (centesimi, entrata) -> lista di (data, id, testo): ricerca veloce anche su migliaia di righe
     indice: dict = {}
     for e in esistenti.itertuples():
-        chiave = (round(e.importo * 100), e.tipo == "Entrata")
+        chiave = (round(e.importo * 100), e.tipo_cat or "Spesa corrente")
         indice.setdefault(chiave, []).append((pd.to_datetime(e.data), e.id,
                                               f"{pd.to_datetime(e.data):%d/%m} {e.descrizione} ({e.metodo or '-'})"))
     usati, risultato = set(), []
     for r in nuovi.itertuples():
         giorno = pd.to_datetime(r.data)
-        chiave = (round(float(r.importo or 0) * 100), tipi.get(getattr(r, "categoria", None)) == "Entrata")
+        chiave = (round(float(r.importo or 0) * 100), tipi.get(getattr(r, "categoria", None), "Spesa corrente"))
         candidati = [(abs((d - giorno).days), i, t) for d, i, t in indice.get(chiave, [])
                      if i not in usati and abs((d - giorno).days) <= GIORNI_DOPPIONE]
         if not candidati:
@@ -355,7 +355,7 @@ def doppioni_esistenti() -> pd.DataFrame:
         JOIN pat_movimenti b ON b.id > a.id AND abs(a.importo - b.importo) < 0.01
              AND abs(julianday(a.data) - julianday(b.data)) <= {GIORNI_DOPPIONE}
         JOIN pat_categorie ca ON ca.id = a.categoria_id
-        JOIN pat_categorie cb ON cb.id = b.categoria_id AND (ca.tipo = 'Entrata') = (cb.tipo = 'Entrata')
+        JOIN pat_categorie cb ON cb.id = b.categoria_id AND ca.tipo = cb.tipo
         LEFT JOIN pat_metodi ma ON ma.id = a.metodo_id
         LEFT JOIN pat_metodi mb ON mb.id = b.metodo_id
         WHERE NOT (a.origine = 'import' AND b.origine = 'import')

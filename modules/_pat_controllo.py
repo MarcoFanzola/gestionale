@@ -107,6 +107,9 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
     t = tipo.lower()
     if t.startswith("utilizzo carta di credito"):
         m.escluso = "Saldo mensile della carta di credito: il dettaglio è nell'estratto della carta"
+    elif t.startswith("pagamento bancomat"):
+        m.descrizione = completa.upper()[:70]
+        m.extra["bancomat"] = True          # compare anche nell'estratto della carta
     elif t.startswith("prelievo"):
         m.descrizione, m.categoria = "PRELIEVO", "Contanti"
         m.metodo, m.metodi_match = "Bancomat", ("Bancomat", "Carta Fineco")
@@ -221,11 +224,15 @@ def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
             visti.add(chiave)
             unici.append(m)
     # i prelievi bancomat compaiono sia nella carta sia nel conto: ne tengo uno solo
-    prelievi_carta = [m for m in unici if m.fonte == "Carta Fineco" and m.categoria == "Contanti"]
+    carta = [m for m in unici if m.fonte == "Carta Fineco"]
+    prelievi_carta = [m for m in carta if m.categoria == "Contanti"]
     finali = []
     for m in unici:
         if m.extra.get("prelievo") and any(abs(p.importo - m.importo) < 0.01 and abs((p.data - m.data).days) <= 4
                                            for p in prelievi_carta):
+            continue
+        if m.extra.get("bancomat") and any(abs(p.importo - m.importo) < 0.01 and abs((p.data - m.data).days) <= 4
+                                           for p in carta):
             continue
         finali.append(m)
     _annulla_storni(finali)
@@ -266,8 +273,19 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
     liberi = set(a.index)
     abbinati, differenze, restanti = [], [], []
 
+    def tipi_ammessi(m: MovBanca) -> set:
+        """Un investimento si abbina solo a un investimento, una tassa a una tassa, ecc."""
+        fissi = {"Investimenti": {"Investimento"}, "Disinvestimenti": {"Giroconto"}, "Tasse e imposte": {"Tasse"},
+                 "Rendite finanziarie": {"Entrata"}, "Stipendio": {"Entrata"}}
+        if m.categoria in fissi:
+            return fissi[m.categoria]
+        if m.importo < 0:
+            return {"Entrata", "Giroconto"}
+        return {"Spesa corrente", "Tasse"}
+
     def migliore(m: MovBanca, tolleranza: float, giorni: int):
         cand = a.loc[list(liberi)]
+        cand = cand[cand["tipo"].isin(tipi_ammessi(m))]
         cand = cand[(cand["netto"] - m.importo).abs() <= tolleranza]
         cand = cand[cand["giorno"].map(lambda d: abs((d - m.data).days) <= giorni)]
         if cand.empty:
