@@ -267,11 +267,60 @@ def leggi_kh_pdf(file, nome_file: str = "") -> dict:
     return {"data": giorno or date.today(), "voci": voci, "totale_banca": None, "istituto": "K&H"}
 
 
+def _euro_it(testo: str) -> float:
+    return float(testo.replace(".", "").replace(",", "."))
+
+
+def leggi_generali_pdf(file, nome_file: str = "") -> dict:
+    """Documenti Generali: riepilogo polizza vita (valore di riscatto), prospetto del fondo pensione PIP
+    (posizione individuale), riepilogo polizze LTC (solo copertura: nessun valore nel patrimonio)."""
+    import pypdf
+
+    testo = "\n".join(p.extract_text() or "" for p in pypdf.PdfReader(file).pages)
+    if "Generali" not in testo:
+        raise ValueError("Non sembra un documento Generali.")
+    t = re.sub(r"[ \t]+", " ", testo)
+    voci, giorno, avviso = [], None, None
+    if m := re.search(r"€ ?([\d.]+,\d{2})\s*Posizione\s+individuale\s+al\s+(\d{2})/(\d{2})/(\d{4})", t):
+        giorno = date(int(m[4]), int(m[3]), int(m[2]))
+        numero = re.search(r"Adesione N\.: ?(\d+)", t)
+        prodotto = "GenerAzione Previdente" if "GenerAzione Previdente" in t else "Piano pensionistico"
+        voci.append(("Fondo pensione / TFR", f"{prodotto} (PIP n. {numero[1] if numero else '?'})",
+                     _euro_it(m[1])))
+    elif m := re.search(r"Valore di riscatto:\s*€ ?([\d.]+,\d{2})", t):
+        nome = re.search(r"Riepilogo della polizza vita (.+?)\s+n° ?(\d+)", re.sub(r"\s+", " ", t))
+        quando = re.search(r"alla data del (\d{2})/(\d{2})/(\d{4})", t)
+        if quando:
+            giorno = date(int(quando[3]), int(quando[2]), int(quando[1]))
+        premi = re.search(r"Totale premi versati:\s*€ ?([\d.]+,\d{2})", t)
+        dettaglio = (f"{nome[1].strip()} (n. {nome[2]})" if nome else "Polizza vita") + \
+            (f" · premi versati {premi[1]} €" if premi else "")
+        voci.append(("Polizze", dettaglio, _euro_it(m[1])))
+    elif "autosufficienza" in t or "Lungavita" in t:
+        nome = re.search(r"Sua polizza (.+?), n\. ?(\d+)", re.sub(r"\s+", " ", t))
+        premio = re.search(r"Importo premio (annuale|semestrale)\s*([\d.]+,\d{2})", t)
+        avviso = (f"«{nome[1] if nome else 'Polizza LTC'}» n. {nome[2] if nome else '?'} è una copertura per la "
+                  "non autosufficienza (LTC): non ha valore di riscatto, quindi non entra nel patrimonio. Il premio"
+                  + (f" ({premio[1]} {premio[2]} €)" if premio else "") + " è una spesa (categoria Assicurazioni).")
+    else:
+        raise ValueError("Documento Generali non riconosciuto.")
+    if m := re.search(r"Documento generato il (\d{2})/(\d{2})/(\d{4})", t):
+        giorno = giorno or date(int(m[3]), int(m[2]), int(m[1]))
+    return {"data": giorno or date.today(), "voci": voci, "totale_banca": None, "istituto": "Generali",
+            "avviso": avviso}
+
+
 def leggi_file_patrimonio(file, nome_file: str) -> dict:
     """Riconosce il formato del file (Fineco .xls, Mediobanca .csv, K&H .pdf).
     Le voci ritornate sono (tipo, dettaglio, importo, valuta)."""
     if nome_file.lower().endswith(".pdf"):
-        dati = leggi_kh_pdf(file, nome_file)
+        import pypdf
+        prima = pypdf.PdfReader(file).pages[0].extract_text() or ""
+        file.seek(0)
+        if "Generali" in prima or "GENERALI" in prima:
+            dati = leggi_generali_pdf(file, nome_file)
+        else:
+            dati = leggi_kh_pdf(file, nome_file)
     elif nome_file.lower().endswith(".csv"):
         dati = leggi_mediobanca_titoli(file, nome_file)
     else:
@@ -446,7 +495,8 @@ def _aggiorna() -> None:
 
     st.caption("Carica i file della banca e i valori si compilano da soli: **Fineco** → *Patrimonio totale* "
                "(.xls); **Mediobanca Premier** → *I miei titoli* (.csv); **K&H** → estratti PDF del conto in euro, "
-               "del conto in fiorini e del conto titoli (anche tutti insieme). Per gli altri istituti inserisci i "
+               "del conto in fiorini e del conto titoli (anche tutti insieme); **Generali** → riepiloghi PDF delle "
+               "polizze e prospetto del fondo pensione (anche tutti insieme). Per gli altri istituti inserisci i "
                "valori a mano nella tabella. Gli importi in valuta estera sono convertiti in euro al cambio BCE e "
                "rivalutati ogni giorno.")
     files = st.file_uploader("File del patrimonio (facoltativi)", type=["xls", "xlsx", "csv", "pdf"],

@@ -705,6 +705,30 @@ def sezione_entrate(df: pd.DataFrame) -> None:
                  alt.Tooltip("sum(importo):Q", title="€", format=",.2f")])
     st.altair_chart(grafico.properties(height=280), width="stretch")
 
+    stip = d[d["categoria"] == "Stipendio"]
+    if not stip.empty:
+        st.markdown("##### 💼 Stipendi per azienda")
+        stip = stip.assign(Azienda=stip["descrizione"].map(lambda x: esercente(x).replace(" - STIPENDIO", "")))
+        per_az = stip.groupby("Azienda")["importo"].agg(["count", "sum"]).sort_values("sum", ascending=False)
+        c = st.columns(len(per_az) if len(per_az) <= 4 else 4)
+        for i, (az, r) in enumerate(per_az.head(4).iterrows()):
+            c[i].metric(az.title(), _euro0(r["sum"]),
+                        f"{r['sum'] / per_az['sum'].sum():.0%} · {int(r['count'])} accrediti".replace(".", ","),
+                        delta_color="off")
+        mesi_az = stip.pivot_table(index="mese", columns="Azienda", values="importo", aggfunc="sum").fillna(0)
+        mesi_az = mesi_az[list(per_az.index)].reindex(range(1, mesi + 1)).fillna(0)
+        mesi_az.columns = [c.title() for c in mesi_az.columns]
+        if len(mesi_az.columns) > 1:
+            mesi_az["Totale"] = mesi_az.sum(axis=1)
+        mesi_az.loc[13] = mesi_az.sum()
+        mesi_az.index = [MESI[i - 1] if i <= 12 else "TOTALE" for i in mesi_az.index]
+        mesi_az = mesi_az.reset_index().rename(columns={"index": "Mese"})
+        st.dataframe(mesi_az.style.format({k: _euro for k in mesi_az.columns if k != "Mese"})
+                     .apply(lambda r: ["font-weight:700" if r["Mese"] == "TOTALE" else "" for _ in r], axis=1),
+                     hide_index=True, width="stretch", height=38 + 35 * len(mesi_az))
+        st.caption("Gli stipendi in fiorini (K&H) sono convertiti in euro al cambio BCE del giorno dell'accredito. "
+                   "Mesi con due accrediti della stessa azienda sono di solito tredicesima o quattordicesima.")
+
     st.markdown("##### Elenco delle entrate")
     filtro = st.segmented_control("Categoria", ["Tutte"] + list(per_cat.index), default="Tutte",
                                   key=f"pe_cat_{anno}", label_visibility="collapsed") or "Tutte"

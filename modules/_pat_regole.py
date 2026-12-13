@@ -28,7 +28,9 @@ INVESTIMENTI = [r"SOTTOSCRIZ", r"\bSOTT\.", r"COMPRAVENDITA", r"ACQUISTO\s+(DI\s
                 r"ACQUISTO\s+(AZION|OBBLIGAZ|ETF|FOND|BTP|CERTIFIC)", r"\bPAC\b", r"PIANO\s+(DI\s+)?ACCUMULO",
                 r"VERSAMENTO\s+(AGGIUNTIVO|FONDO|PIANO|PAC|PREMIO|POLIZZA)", r"\bSICAV\b", r"\bETF\b",
                 r"\bOBBLIGAZION", r"\bAZIONI\b", r"\bBTP\b", r"\bBSKT/", r"CERTIFICAT[OI]\s+(DI\s+)?INVESTIMENT", r"\bSWITCH\b", r"FONDO\s+PENSIONE",
-                r"\bFOND[OI]\s+(COMUNE|D.INVESTIMENTO|INVESTIMENTO)", r"\bTITOLI\s*-\s*SOTT"]
+                r"\bFOND[OI]\s+(COMUNE|D.INVESTIMENTO|INVESTIMENTO)", r"\bTITOLI\s*-\s*SOTT",
+                # rate della polizza unit-linked UCI Life P-Plan (piano di accumulo in polizza, via Fineco)
+                r"\bUCI\s+LIF", r"\bULI\s+RATA", r"P-?PLAN"]
 _NON_INVESTIMENTI = [r"RITENUTA", r"\bRIT\.", r"IMPOSTA", r"BOLLO", r"COMMISSION", r"CEDOL", r"DIVIDEND",
                      r"CANONE", r"INTERESS"]
 _INV = [re.compile(p) for p in INVESTIMENTI]
