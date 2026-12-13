@@ -310,6 +310,29 @@ def leggi_generali_pdf(file, nome_file: str = "") -> dict:
             "avviso": avviso}
 
 
+ISTITUTO_ANIMA = "Fondo pensione Arti & Mestieri (Anima)"
+
+
+def leggi_anima_pdf(file, nome_file: str = "") -> dict:
+    """Prospetto annuale del fondo pensione aperto Arti & Mestieri (Anima SGR): posizione individuale."""
+    import pypdf
+
+    testo = "\n".join(p.extract_text() or "" for p in pypdf.PdfReader(file).pages)
+    posizioni = re.findall(r"Posizione individuale al (\d{2})/(\d{2})/(\d{4}) ([\d.]+,\d{2})", testo)
+    if not posizioni:
+        raise ValueError("Nel prospetto non trovo la posizione individuale.")
+    g, mm, a, valore = max(posizioni, key=lambda x: (x[2], x[1], x[0]))
+    comparto = re.search(r"^([A-Z][A-Z0-9 +]+?) 100,00%", testo, re.M)
+    codice = re.search(r"Codice di iscrizione: ?(\d+)", testo)
+    dettaglio = "Arti & Mestieri" + (f" · comparto {comparto[1].strip().title()}" if comparto else "") + \
+        (f" (iscrizione n. {codice[1]})" if codice else "")
+    return {"data": date(int(a), int(mm), int(g)), "voci": [("Fondo pensione / TFR", dettaglio, _euro_it(valore))],
+            "totale_banca": None, "istituto": ISTITUTO_ANIMA,
+            "avviso": "Il prospetto è annuale: durante l'anno puoi aggiornare il valore a mano con la posizione "
+                      "che vedi sul sito del fondo (scegli questo istituto, la tabella si compila con i valori "
+                      "precedenti e cambi solo l'importo)."}
+
+
 def leggi_file_patrimonio(file, nome_file: str) -> dict:
     """Riconosce il formato del file (Fineco .xls, Mediobanca .csv, K&H .pdf).
     Le voci ritornate sono (tipo, dettaglio, importo, valuta)."""
@@ -319,6 +342,8 @@ def leggi_file_patrimonio(file, nome_file: str) -> dict:
         file.seek(0)
         if "Generali" in prima or "GENERALI" in prima:
             dati = leggi_generali_pdf(file, nome_file)
+        elif "ARTI & MESTIERI" in prima.upper() or "ANIMA" in prima.upper():
+            dati = leggi_anima_pdf(file, nome_file)
         else:
             dati = leggi_kh_pdf(file, nome_file)
     elif nome_file.lower().endswith(".csv"):
@@ -496,7 +521,8 @@ def _aggiorna() -> None:
     st.caption("Carica i file della banca e i valori si compilano da soli: **Fineco** → *Patrimonio totale* "
                "(.xls); **Mediobanca Premier** → *I miei titoli* (.csv); **K&H** → estratti PDF del conto in euro, "
                "del conto in fiorini e del conto titoli (anche tutti insieme); **Generali** → riepiloghi PDF delle "
-               "polizze e prospetto del fondo pensione (anche tutti insieme). Per gli altri istituti inserisci i "
+               "polizze e prospetto del fondo pensione (anche tutti insieme); **fondo Arti & Mestieri** → prospetto "
+               "annuale PDF di Anima. Per gli altri istituti inserisci i "
                "valori a mano nella tabella. Gli importi in valuta estera sono convertiti in euro al cambio BCE e "
                "rivalutati ogni giorno.")
     files = st.file_uploader("File del patrimonio (facoltativi)", type=["xls", "xlsx", "csv", "pdf"],
