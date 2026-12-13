@@ -52,6 +52,7 @@ CATEGORIE_INIZIALI = [  # nome, tipo, icona
     ("Rendite finanziarie", "Entrata", "💹"),
     ("Altre entrate", "Entrata", "➕"),
     ("Giroconto", "Giroconto", "🔁"),
+    ("Disinvestimenti", "Giroconto", "🔄"),
 ]
 METODI_INIZIALI = [  # nome, tipo, attivo
     ("Bonifico", "Conto", 1), ("Carta Fineco", "Carta", 1), ("Carta K&H", "Carta", 1),
@@ -420,11 +421,39 @@ def _sezione_investimenti_come_spese(df: pd.DataFrame) -> None:
             st.rerun()
 
 
+def _sezione_disinvestimenti_come_entrate(df: pd.DataFrame) -> None:
+    """Entrate che sono vendite o rimborsi di investimenti (capitale che rientra, non reddito)."""
+    sospetti = df[(df["tipo"] == "Entrata") & df["descrizione"].map(regole.e_disinvestimento)]
+    if sospetti.empty:
+        return
+    with st.expander(f"🔄 Vendite di investimenti registrate come entrate ({len(sospetti)} · "
+                     f"{_euro(sospetti['importo'].sum())})", expanded=True):
+        st.caption("Vendite di titoli, rimborsi di fondi o obbligazioni a scadenza sono **capitale che rientra**, "
+                   "non reddito: spostali in **Disinvestimenti**, così non gonfiano entrate e risparmio.")
+        vista = sospetti[["id", "data", "descrizione", "importo", "categoria", "metodo"]].copy()
+        vista.insert(0, "sposta", True)
+        ed = st.data_editor(vista, hide_index=True, width="stretch", key="pv_disinv",
+                            disabled=["data", "descrizione", "importo", "categoria", "metodo"],
+                            column_config={"sposta": st.column_config.CheckboxColumn("🔄", width="small"),
+                                           "id": None,
+                                           "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                                           "importo": st.column_config.NumberColumn("Importo €", format="%.2f")})
+        scelti = ed[ed["sposta"]]["id"].tolist()
+        if st.button(f"🔄 Sposta {len(scelti)} in Disinvestimenti", type="primary", disabled=not scelti):
+            cid = _ids("pat_categorie")["Disinvestimenti"]
+            with db.connessione() as conn:
+                conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?",
+                                 [(cid, int(i)) for i in scelti])
+            _flash(f"{len(scelti)} movimenti spostati in Disinvestimenti.", "🔄")
+            st.rerun()
+
+
 def sezione_movimenti(df: pd.DataFrame) -> None:
     if df.empty:
         st.info("Nessun movimento.")
         return
     _sezione_investimenti_come_spese(df)
+    _sezione_disinvestimenti_come_entrate(df)
     _sezione_doppioni()
     anni = sorted(df["anno"].dropna().astype(int).unique(), reverse=True)
     with st.expander("🔎 Ricerca e filtri", expanded=True):
@@ -1075,7 +1104,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
         righe = []
         for m in ris["mancanti"]:
             cat = m.categoria or suggerisci_categoria(m.descrizione) or "Altro"
-            if m.importo < 0 and cat not in ("Rendite finanziarie", "Stipendio", "Altre entrate"):
+            if m.importo < 0 and cat not in ("Rendite finanziarie", "Stipendio", "Altre entrate", "Disinvestimenti"):
                 cat = "Rimborsi"
             righe.append({"aggiungi": True, "data": m.data, "descrizione": m.descrizione or m.testo[:70].upper(),
                           "importo": round(abs(m.importo), 2), "metodo": m.metodo, "categoria": cat,

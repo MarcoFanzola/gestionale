@@ -9,6 +9,8 @@ import re
 
 import pandas as pd
 
+from modules import _pat_regole as regole
+
 TITOLARE = ("FANZOLA", "MARCO")   # bonifici in cui l'ordinante è il titolare = giroconti tra conti propri
 
 
@@ -45,11 +47,13 @@ def _entrata(tipo_op: str, completa: str) -> tuple[str, str]:
     ordin = _ordinante(completa)
     if t.startswith("stipendio"):
         return f"{ordin or 'STIPENDIO'} - STIPENDIO", "Stipendio"
+    if regole.e_disinvestimento(f"{tipo_op} {completa}"):
+        return _testo(tipo_op, completa), "Disinvestimenti"
     if any(k in t for k in ("dividendo", "div.lordo", "cedol", "proventi", "interessi")):
         dettaglio = re.sub(r"^(Div\.su|Div\.lordo su)\s*", "", _pulisci(completa), flags=re.I)[:50]
         return f"{tipo_op.upper()} - {dettaglio}", "Rendite finanziarie"
     if t.startswith("rimborso titoli") or t.startswith("vendita"):
-        return _testo(tipo_op, completa), "Giroconto"
+        return _testo(tipo_op, completa), "Disinvestimenti"
     if t.startswith("bonifico") or t.startswith("giroconto"):
         if ordin and _e_titolare(ordin):
             return f"GIROCONTO DA ALTRO CONTO - {_causale(completa)}".rstrip(" -"), "Giroconto"
