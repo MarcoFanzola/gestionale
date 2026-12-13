@@ -7,7 +7,7 @@ import re
 
 REGOLE = [
  ("Contanti", [r"^PRELIEVO", r"PRELIEVO CONTANTI", r"ACQUISTO VALUTA", r"CAMBIO VALUTA"]),
- ("Tasse e imposte", [r"\bF24\b", r"\bBOLLO\b(?!.*(SPESA|NOTARILE))", r"\bIMU\b", r"\bTARI\b", r"IMPOSTA", r"AGENZIA (DELLE )?ENTRATE", r"\bIRPEF\b", r"CANONE RAI", r"TASSA", r"MULTA", r"CONTRAVVENZ", r"\bPAGOPA\b", r"\b730\b", r"ACI - "]),
+ ("Tasse e imposte", [r"RITENUTA", r"\bRIT\.", r"\bF24\b", r"\bBOLLO\b(?!.*(SPESA|NOTARILE))", r"\bIMU\b", r"\bTARI\b", r"IMPOSTA", r"AGENZIA (DELLE )?ENTRATE", r"\bIRPEF\b", r"CANONE RAI", r"TASSA", r"MULTA", r"CONTRAVVENZ", r"\bPAGOPA\b", r"\b730\b", r"ACI - "]),
  ("Investimenti", [r"\bPAC\b", r"VERSAMENTO FONDO", r"SOTTOSCRIZ", r"\bETF\b", r"BTP\b", r"FONDO PENSIONE"]),
  ("Abbonamenti e digitale", [r"^SKY\b", r"NETFLIX", r"\bDAZN\b", r"SPOTIFY", r"APPLE", r"ICLOUD", r"GOOGLE", r"AMAZON PRIME", r"PRIME VIDEO", r"DISNEY", r"NOW TV", r"ARUBA", r"FILESONIC", r"WUPLOAD", r"MICROSOFT", r"OFFICE 365", r"ABB\.", r"ABBONAMENTO", r"RICARICA", r"TIM\b", r"VODAFONE", r"WIND", r"ILIAD", r"FASTWEB", r"\bESIM\b", r"HOLAFLY", r"TRAVELSIM", r"APP STORE", r"PLAYSTATION", r"CHATGPT", r"OPENAI", r"CLAUDE", r"ANTHROPIC", r"YOUTUBE", r"AUDIBLE", r"KINDLE", r"MONDADORI", r"FOCUS", r"CORRIERE", r"GAZZETTA", r"SOLE 24", r"LINKEDIN", r"DROPBOX", r"NORDVPN", r"VPN"]),
  ("Assicurazioni", [r"ASSICURAZ", r"ASSIC\.", r"POLIZZA", r"\bASS\. ", r"GENIALLOYD", r"REALE MUTUA", r"ALLIANZ", r"GENERALI", r"UNIPOL", r"AXA\b", r"ZURICH", r"LINEAR\b", r"PRIMA\.IT", r"VERTI\b", r"CONTE\.IT", r"ASSIVIA", r"24H ASSISTANCE", r"HEYMONDO", r"AMV\b"]),
@@ -23,11 +23,31 @@ REGOLE = [
  ("Casa e utenze", [r"ENEL", r"\bA2A\b", r"IREN", r"HERA\b", r"GAS\b", r"LUCE\b", r"ACQUA\b", r"BOLLETT", r"CONDOMIN", r"AFFITTO", r"MUTUO", r"IKEA", r"LEROY", r"BRICO", r"OBI\b", r"MOBIL", r"ARREDA", r"ELETTRODOM", r"DELONGHI", r"UNIEURO", r"MEDIAWORLD", r"EURONICS", r"DARTY", r"MONCLICK", r"TRONY", r"CARTUCCIA", r"STAMPANTE", r"LAMPAD", r"IDRAULIC", r"ELETTRICIST", r"PULIZI", r"LAVANDERIA", r"TINTORIA", r"FERRAMENTA", r"CASALINGH", r"QUOTA APPART", r"SPESE CONDOM", r"TENDE", r"DECODER", r"TV\b", r"LOVEOFFICE", r"CANCELLERIA", r"RACCOGLITORI"]),
 ]
 
+# Operazioni che sono INVESTIMENTI e non spese: alimentazione fondi, PAC, acquisto di azioni/obbligazioni…
+INVESTIMENTI = [r"SOTTOSCRIZ", r"\bSOTT\.", r"COMPRAVENDITA", r"ACQUISTO\s+(DI\s+)?TITOL", r"\bACQ\.?\s+TITOL",
+                r"ACQUISTO\s+(AZION|OBBLIGAZ|ETF|FOND|BTP|CERTIFIC)", r"\bPAC\b", r"PIANO\s+(DI\s+)?ACCUMULO",
+                r"VERSAMENTO\s+(AGGIUNTIVO|FONDO|PIANO|PAC|PREMIO|POLIZZA)", r"\bSICAV\b", r"\bETF\b",
+                r"\bOBBLIGAZION", r"\bAZIONI\b", r"\bBTP\b", r"\bBSKT/", r"CERTIFICAT[OI]\s+(DI\s+)?INVESTIMENT", r"\bSWITCH\b", r"FONDO\s+PENSIONE",
+                r"\bFOND[OI]\s+(COMUNE|D.INVESTIMENTO|INVESTIMENTO)", r"\bTITOLI\s*-\s*SOTT"]
+_NON_INVESTIMENTI = [r"RITENUTA", r"\bRIT\.", r"IMPOSTA", r"BOLLO", r"COMMISSION", r"CEDOL", r"DIVIDEND",
+                     r"CANONE", r"INTERESS"]
+_INV = [re.compile(p) for p in INVESTIMENTI]
+_NON_INV = [re.compile(p) for p in _NON_INVESTIMENTI]
+
+
+def e_investimento(testo: str) -> bool:
+    """True se il testo descrive un acquisto di strumenti finanziari (non una spesa)."""
+    t = (testo or "").upper()
+    return any(p.search(t) for p in _INV) and not any(p.search(t) for p in _NON_INV)
+
+
 _COMPILATE = [(c, [re.compile(p) for p in ps]) for c, ps in REGOLE]
 
 
 def categoria_da_regole(descrizione: str):
     d = (descrizione or "").upper()
+    if e_investimento(d):
+        return "Investimenti"
     for categoria, schemi in _COMPILATE:
         if any(s.search(d) for s in schemi):
             return categoria

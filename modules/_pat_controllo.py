@@ -11,6 +11,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 from modules import _pat_banche as banche
+from modules import _pat_regole as regole
 
 TOLLERANZA_GIORNI = 7
 
@@ -114,12 +115,14 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
         benef = _beneficiario(completa)
         if benef and banche._e_titolare(benef):
             m.escluso = "Giroconto verso un tuo altro conto"
+        elif regole.e_investimento(completa):
+            m.descrizione, m.categoria = f"{(benef or 'BONIFICO').upper()} - INVESTIMENTO", "Investimenti"
         else:
             m.descrizione = (benef or "BONIFICO").upper()
     elif "delega f24" in t or t.startswith("ritenuta") or "imposta" in t or "bollo" in t:
         m.descrizione = (tipo if "f24" in t else f"{tipo} - {completa[:40]}").upper()
         m.categoria = "Tasse e imposte"
-    elif t.startswith("sottoscrizione") or t.startswith("acquisto") or "pac" in t.split():
+    elif regole.e_investimento(f"{tipo} {completa}"):
         m.descrizione, m.categoria = f"{tipo} - {completa[:45]}".upper(), "Investimenti"
     elif t.startswith("commissioni") or t.startswith("canone"):
         m.descrizione, m.categoria = (completa or tipo).upper()[:70], "Commissioni bancarie"
@@ -163,7 +166,7 @@ def leggi_conto_mediobanca(file) -> list[MovBanca]:
             m.descrizione, m.categoria = testo.upper()[:70], "Rendite finanziarie"
         elif importo < 0 and "stipend" in tl:
             m.descrizione, m.categoria = testo.upper()[:70], "Stipendio"
-        elif tl.startswith("titoli - sott") or "acquisto" in tl or "pac" in tl.split():
+        elif regole.e_investimento(testo):
             nome = testo.split(" - ")[-1].strip()
             m.descrizione, m.categoria = f"SOTTOSCRIZIONE - {nome}".upper()[:70], "Investimenti"
         elif "imposta" in tl or "bollo" in tl or "ritenuta" in tl or "f24" in tl:
