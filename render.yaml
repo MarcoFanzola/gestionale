@@ -5,11 +5,11 @@ services:
     name: gestionale-marco
     runtime: python
     region: frankfurt
-    plan: starter
+    plan: 0.5c-512mb        # sempre acceso, 0,5 CPU / 512 MB (ex "Starter")
     buildCommand: pip install -r requirements.txt
     startCommand: python avvio_cloud.py
     healthCheckPath: /_stcore/health
-    autoDeploy: true
+    autoDeployTrigger: commit   # ogni pubblicazione su GitHub aggiorna l'app
     disk:
       name: dati
       mountPath: /var/data
