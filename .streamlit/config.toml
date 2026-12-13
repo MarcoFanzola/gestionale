@@ -1,0 +1,18 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+# Serve la cartella static/ (icone e manifest per installare l'app sul telefono)
+enableStaticServing = true
+maxUploadSize = 200
+
+[client]
+# Barra in alto ridotta all'essenziale (niente pulsante "Deploy")
+toolbarMode = "minimal"
+
+[theme]
+primaryColor = "#7B1E3A"
+# Aptos (Windows 11 / Office); dove non c'è (es. Android) si usa Segoe UI o il carattere di sistema
+font = "Aptos, Segoe UI, sans-serif"
+headingFont = "Aptos Display, Aptos, Segoe UI, sans-serif"

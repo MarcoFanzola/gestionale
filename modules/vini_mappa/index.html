@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<!-- Mappa della cantina in stile Vinotag: bottiglie testa-coda, drag & drop.
+     Componente Streamlit "v1" senza dipendenze esterne (funziona offline). -->
+<style>
+  :root { --legno:#c8996b; --legno-scuro:#a8784c; --fondo:#141414; --vetro:#1d1e22; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; padding:0; background:transparent; font-family: "Source Sans Pro", "Segoe UI", sans-serif; }
+  #app { background:var(--fondo); border-radius:14px; padding:14px 14px 18px; color:#eee; user-select:none; }
+  .titolo { text-align:center; margin:0 0 8px; }
+  .titolo span { display:inline-block; background:var(--legno); color:#3a2414; padding:4px 18px;
+                 letter-spacing:4px; font-weight:700; font-family: Georgia, serif; border-radius:3px 3px 0 0; }
+  .mobile { border:2px solid var(--legno); border-radius:4px; padding:0 0 4px; }
+  .ripiano { position:relative; margin:0 auto; }
+  .banda { background:var(--legno); color:#2e1c0f; display:flex; align-items:center; justify-content:space-between;
+           padding:5px 14px; font-weight:700; font-size:15px; margin-bottom:10px; }
+  .banda small { font-weight:500; opacity:.75; margin-left:6px; }
+  .conte { display:flex; gap:10px; align-items:center; font-weight:600; font-size:13px; }
+  .pallino { display:inline-block; width:11px; height:11px; border-radius:50%; margin-right:3px; vertical-align:-1px; }
+  .slot { position:absolute; cursor:pointer; }
+  .slot svg { position:absolute; left:0; top:0; width:100%; height:100%; overflow:visible; }
+  .slot.capovolta svg { transform: rotate(180deg); }
+  .slot .testo { position:absolute; left:6%; right:6%; text-align:center; line-height:1.15; pointer-events:none;
+                 text-shadow:0 1px 2px #000; }
+  .testo .c { font-weight:700; color:#fff; }
+  .testo .v { color:#e9e4df; margin-top:3px; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+  .testo .a { font-weight:700; margin-top:4px; letter-spacing:1px; }
+  .testo .badge { display:inline-block; font-size:10px; padding:0 5px; border-radius:5px; margin:3px 2px 0; color:#fff; letter-spacing:0; }
+  .badge.fmt { background:#3949ab; } .badge.star { background:#c9a227; color:#2a1d00; }
+  .vuoto path.corpo { fill: rgba(200,153,107,.10); stroke: rgba(200,153,107,.45); stroke-dasharray:5 4; }
+  .vuoto:hover path.corpo { fill: rgba(200,153,107,.25); }
+  .vuoto .piu { position:absolute; left:0; right:0; text-align:center; color:rgba(200,153,107,.8); font-size:22px; pointer-events:none; opacity:0; }
+  .vuoto:hover .piu { opacity:1; }
+  .pieno:hover svg { filter: drop-shadow(0 0 6px rgba(255,220,170,.55)); }
+  .trascinata { opacity:.35; }
+  .bersaglio path.corpo { fill: rgba(67,160,71,.35) !important; stroke:#66bb6a !important; stroke-dasharray:none !important; }
+  .bersaglio.pieno path.corpo { stroke:#66bb6a !important; stroke-width:3px; }
+  .vietato path.corpo { stroke:#e53935 !important; stroke-width:3px; }
+  .stoccaggio { padding:6px 0 10px; border-radius:4px; }
+  .stoccaggio.bersaglio { background:rgba(67,160,71,.14); outline:2px dashed #66bb6a; outline-offset:-4px; }
+  .stoccaggio .lista { display:flex; flex-wrap:wrap; justify-content:center; padding:0 10px; }
+  .stoccaggio .slot { position:relative; flex:0 0 auto; }
+  .vuota-msg { color:#9b8b7d; font-size:13px; padding:8px 4px; }
+  .aiuto { color:#a89888; font-size:12px; text-align:center; margin-top:10px; }
+  /* Zona "porta fuori": visibile solo mentre trascini una bottiglia della cantina */
+  #portaFuori { position:fixed; left:50%; top:10px; transform:translateX(-50%); z-index:50; display:none;
+                background:rgba(30,30,34,.96); color:#f1e6da; border:2px dashed #e0a96d; border-radius:14px;
+                padding:14px 26px; font-weight:700; font-size:15px; box-shadow:0 8px 26px rgba(0,0,0,.6);
+                text-align:center; pointer-events:auto; }
+  #portaFuori small { display:block; font-weight:400; font-size:12px; color:#c9b39c; margin-top:3px; }
+  #portaFuori.attivo { display:block; }
+  #portaFuori.sopra { background:#7a4b1f; border-style:solid; color:#fff; }
+  /* Elenco fuori cantina: fuori dal mobile, su fondo diverso */
+  .fuori { margin-top:16px; border:2px dashed #6d5a49; border-radius:10px; padding:8px 8px 12px; background:#1d1a17; }
+  .fuori.bersaglio { background:rgba(224,169,109,.12); border-color:#e0a96d; }
+  .fuori h4 { margin:2px 6px 8px; font-size:14px; color:#e8c79f; display:flex; justify-content:space-between; }
+  .fuori h4 small { font-weight:400; color:#a89888; }
+  .fuori .lista { display:flex; flex-wrap:wrap; justify-content:center; }
+  .fuori .slot { position:relative; flex:0 0 auto; }
+  .fuori .slot svg { transform: rotate(-8deg); }
+  .fuori { margin:0 0 14px; }
+  /* Selezione con clic: bottiglia scelta + posti dove metterla */
+  .slot.selezionata svg { filter: drop-shadow(0 0 10px #ffd36b) drop-shadow(0 0 3px #ffd36b); }
+  .slot.selezionata svg { transform: rotate(0deg) translateY(-6px); }
+  #app.in-selezione .ripiano .slot.vuoto path.corpo { fill: rgba(67,160,71,.28); stroke:#66bb6a; stroke-dasharray:none; }
+  #app.in-selezione .ripiano .slot.vuoto .piu { opacity:1; color:#a5d6a7; }
+  #app.in-selezione .ripiano .slot.vuoto.no path.corpo { fill: rgba(200,153,107,.06); stroke: rgba(200,153,107,.3); stroke-dasharray:5 4; }
+  #app.in-selezione .ripiano .slot.vuoto.no .piu { opacity:0; }
+  #avvisoSel { position:fixed; left:50%; bottom:12px; transform:translateX(-50%); z-index:60; display:none;
+               background:#2d4a2f; color:#eaf6ea; border:1px solid #66bb6a; border-radius:12px; padding:10px 16px;
+               font-size:14px; box-shadow:0 6px 20px rgba(0,0,0,.55); max-width:90%; text-align:center; }
+  #avvisoSel b { color:#fff; }
+  #avvisoSel button { margin-left:12px; background:transparent; color:#cde8cd; border:1px solid #8fbf8f; border-radius:8px;
+                      padding:3px 10px; cursor:pointer; font:inherit; font-size:13px; }
+  #avvisoSel.attivo { display:block; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="avvisoSel"></div>
+<div id="portaFuori">🚪 Rilascia qui per togliere la bottiglia dalla cantina
+  <small>(oppure trascinala fuori dalla mappa) · poi scegli: consumata o fuori cantina</small></div>
+<script>
+// ---------------------------------------------------------------- Streamlit
+function invia(type, dati) {
+  window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, dati || {}), "*");
+}
+function impostaValore(v) {
+  v.nonce = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  invia("streamlit:setComponentValue", { value: v, dataType: "json" });
+}
+let ultimaAltezza = 0;
+function aggiornaAltezza() {
+  const app = document.getElementById("app");
+  const h = Math.min(Math.ceil(app.getBoundingClientRect().height) + 6, (DATI && DATI.altezza) || 900);
+  if (Math.abs(h - ultimaAltezza) > 1) {
+    ultimaAltezza = h;
+    invia("streamlit:setFrameHeight", { height: h });
+  }
+}
+let DATI = null;
+window.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "streamlit:render") {
+    DATI = e.data.args.dati;
+    disegna();
+  }
+});
+let ultimaLarghezza = 0;
+window.addEventListener("resize", function () {
+  if (DATI && window.innerWidth !== ultimaLarghezza) { ultimaLarghezza = window.innerWidth; disegna(); }
+});
+invia("streamlit:componentReady", { apiVersion: 1 });
+
+// ---------------------------------------------------------------- Disegno
+const NS = "http://www.w3.org/2000/svg";
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// Sagoma di bottiglia (in piedi) in un riquadro w x h
+function pathBottiglia(w, h) {
+  const nw = w * 0.36, x0 = (w - nw) / 2, x1 = x0 + nw;
+  const collo = h * 0.27, spalla = h * 0.13, r = Math.min(w * 0.14, 14), lab = h * 0.012;
+  return `M${x0 - lab},0 H${x1 + lab} V${h * 0.025} H${x1} V${collo}
+          C${x1},${collo + spalla * 0.55} ${w},${collo + spalla * 0.35} ${w},${collo + spalla}
+          V${h - r} Q${w},${h} ${w - r},${h} H${r} Q0,${h} 0,${h - r} V${collo + spalla}
+          C0,${collo + spalla * 0.35} ${x0},${collo + spalla * 0.55} ${x0},${collo}
+          V${h * 0.025} H${x0 - lab} Z`;
+}
+
+function svgBottiglia(w, h, b, colori) {
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  const id = "g" + Math.random().toString(36).slice(2, 8);
+  if (b) {
+    const col = colori[b.tipologia] || colori["Altro"];
+    svg.innerHTML = `
+      <defs><linearGradient id="${id}" x1="0" x2="1">
+        <stop offset="0" stop-color="#111214"/><stop offset=".18" stop-color="#2b2d33"/>
+        <stop offset=".32" stop-color="#1d1e22"/><stop offset="1" stop-color="#151619"/></linearGradient></defs>
+      <path class="corpo" d="${pathBottiglia(w, h)}" fill="url(#${id})" stroke="${b.alto_pregio ? "#c9a227" : "#000"}"
+            stroke-width="${b.alto_pregio ? 2.5 : 1}"/>
+      <rect x="${w * 0.30}" y="0" width="${w * 0.40}" height="${h * 0.20}" rx="${w * 0.04}" fill="${col}"/>
+      <rect x="${w * 0.30}" y="0" width="${w * 0.13}" height="${h * 0.20}" rx="${w * 0.04}" fill="rgba(0,0,0,.25)"/>`;
+  } else {
+    svg.innerHTML = `<path class="corpo" d="${pathBottiglia(w, h)}"/>`;
+  }
+  return svg;
+}
+
+function testoBottiglia(b, colori, fs) {
+  const col = colori[b.tipologia] || colori["Altro"];
+  const annCol = (b.tipologia === "Rosso" || b.tipologia === "Rosato" || b.tipologia === "Dolce/Passito") ? "#c2405f" : col;
+  let badge = "";
+  if (b.alto_pregio) badge += `<span class="badge star">★</span>`;
+  if (b.formato_label && b.formato_label !== "Standard") badge += `<span class="badge fmt">${esc(b.formato_label)}</span>`;
+  const d = document.createElement("div");
+  d.className = "testo";
+  d.style.fontSize = fs + "px";
+  d.innerHTML = `<div class="c">${esc(b.cantina)}</div><div class="v">${esc(b.vino)}</div>
+                 <div class="a" style="color:${annCol}">${esc(b.annata || "–")}</div><div>${badge}</div>`;
+  return d;
+}
+
+let trascinata = null;   // {id, litri}
+
+function compatibile(litri, tipo) { return ((litri || 0.75) > 1.0) === (tipo === "Magnum"); }
+
+// ---------------------------------------------------------------- Selezione con clic
+// Clic su una bottiglia fuori cantina / in stoccaggio = la selezioni; poi clic su un posto = la metti lì.
+let selezionata = null;   // {id, litri, nome}
+function aggiornaSelezione() {
+  const app = document.getElementById("app"), av = document.getElementById("avvisoSel");
+  document.querySelectorAll(".slot.selezionata").forEach(x => x.classList.remove("selezionata"));
+  document.querySelectorAll(".ripiano .slot.vuoto").forEach(x =>
+    x.classList.toggle("no", !!selezionata && !compatibile(selezionata.litri, x.dataset.tipo)));
+  if (!selezionata) { app.classList.remove("in-selezione"); av.classList.remove("attivo"); return; }
+  const el = document.querySelector(`.slot[data-id="${selezionata.id}"]`);
+  if (el) el.classList.add("selezionata");
+  app.classList.add("in-selezione");
+  av.innerHTML = `Hai scelto <b>${esc(selezionata.nome)}</b>: ora fai clic sul posto (verde) dove metterla` +
+                 `<button id="annullaSel">Annulla</button>`;
+  av.classList.add("attivo");
+  document.getElementById("annullaSel").onclick = () => { selezionata = null; aggiornaSelezione(); };
+}
+document.addEventListener("keydown", e => { if (e.key === "Escape" && selezionata) { selezionata = null; aggiornaSelezione(); } });
+
+function creaSlot(opz) {
+  // opz: {b, w, h, left, top, capovolta, rip, posto, colori, fs, stoccaggio}
+  const el = document.createElement("div");
+  el.className = "slot " + (opz.b ? "pieno" : "vuoto") + (opz.capovolta ? " capovolta" : "");
+  el.style.width = opz.w + "px"; el.style.height = opz.h + "px";
+  if (opz.b) el.dataset.id = opz.b.id;
+  if (opz.rip) el.dataset.tipo = opz.rip.tipo;
+  if (!opz.stoccaggio) { el.style.left = opz.left + "px"; el.style.top = opz.top + "px"; }
+  el.appendChild(svgBottiglia(opz.w, opz.h, opz.b, opz.colori));
+  if (opz.b) {
+    const t = testoBottiglia(opz.b, opz.colori, opz.fs);
+    // testo sul corpo della bottiglia (in basso se in piedi, in alto se capovolta)
+    if (opz.capovolta) t.style.top = (opz.h * 0.05) + "px"; else t.style.bottom = (opz.h * 0.05) + "px";
+    t.style.maxHeight = (opz.h * 0.55) + "px"; t.style.overflow = "hidden";
+    el.appendChild(t);
+    el.title = `${opz.b.cantina} – ${opz.b.vino} ${opz.b.annata || ""}` +
+               (opz.posto ? `\nPosto ${opz.posto}${opz.orient ? " (" + opz.orient + " verso di te)" : ""}` : (opz.fuori ? "\nFuori cantina" : "\nZona di stoccaggio")) +
+               (opz.stoccaggio ? "\nClic: seleziona e poi scegli il posto · Doppio clic: scheda · Trascina: sposta"
+                               : "\nClic: apri scheda · Trascina: sposta");
+    el.draggable = true;
+    el.addEventListener("dragstart", e => {
+      trascinata = { id: opz.b.id, litri: opz.b.litri, fuori: !!opz.fuori };
+      // Zona in alto: dalla cantina = "togli dalla cantina"; dall'elenco fuori cantina = "consumata"
+      const pf = document.getElementById("portaFuori");
+      pf.innerHTML = opz.fuori
+        ? "🍾 Rilascia qui per segnarla come consumata<small>(oppure trascinala fuori dalla mappa) · si apre la scheda di consumo</small>"
+        : "🚪 Rilascia qui per togliere la bottiglia dalla cantina<small>(oppure trascinala fuori dalla mappa) · poi scegli: consumata, altro ripiano o fuori cantina</small>";
+      pf.classList.add("attivo");
+      e.dataTransfer.setData("text/plain", String(opz.b.id));
+      e.dataTransfer.effectAllowed = "move";
+      setTimeout(() => el.classList.add("trascinata"), 0);
+    });
+    el.addEventListener("dragend", e => {
+      el.classList.remove("trascinata");
+      const pf = document.getElementById("portaFuori");
+      pf.classList.remove("attivo", "sopra");
+      // Rilasciata fuori dalla mappa (nessun bersaglio e puntatore oltre i bordi): toglila dalla cantina
+      const fuoriFinestra = e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight;
+      if (trascinata && opz.b && e.dataTransfer.dropEffect === "none" && fuoriFinestra)
+        impostaValore({ azione: opz.fuori ? "consuma" : "fuori", bottiglia: opz.b.id });
+      trascinata = null; pulisci();
+    });
+    el.addEventListener("click", () => {
+      if (opz.stoccaggio) {          // fuori cantina o in stoccaggio: clic = seleziona (doppio clic = scheda)
+        selezionata = (selezionata && selezionata.id === opz.b.id) ? null
+          : { id: opz.b.id, litri: opz.b.litri, nome: `${opz.b.cantina} – ${opz.b.vino} ${opz.b.annata || ""}` };
+        aggiornaSelezione();
+      } else if (selezionata) {      // bottiglia selezionata + clic su un posto occupato = scambio
+        const id = selezionata.id; selezionata = null; aggiornaSelezione();
+        impostaValore({ azione: "sposta", bottiglia: id, ripiano: opz.rip.id, posto: opz.posto });
+      } else impostaValore({ azione: "apri", bottiglia: opz.b.id });
+    });
+    if (opz.stoccaggio) el.addEventListener("dblclick", () => { selezionata = null; aggiornaSelezione();
+                                                                impostaValore({ azione: "apri", bottiglia: opz.b.id }); });
+  } else {
+    const p = document.createElement("div");
+    p.className = "piu"; p.textContent = "+"; p.style.top = (opz.capovolta ? opz.h * 0.2 : opz.h * 0.62) + "px";
+    el.appendChild(p);
+    el.title = `Posto ${opz.posto} libero${opz.orient ? " (" + opz.orient + " verso di te)" : ""}\nClic: metti una bottiglia dallo stoccaggio`;
+    if (!opz.stoccaggio)
+      el.addEventListener("click", () => {
+        if (selezionata) {
+          if (!compatibile(selezionata.litri, opz.rip.tipo)) return;
+          const id = selezionata.id; selezionata = null; aggiornaSelezione();
+          impostaValore({ azione: "sposta", bottiglia: id, ripiano: opz.rip.id, posto: opz.posto });
+        } else impostaValore({ azione: "metti", ripiano: opz.rip.id, posto: opz.posto });
+      });
+  }
+  if (!opz.stoccaggio) {
+    el.addEventListener("dragover", e => {
+      if (!trascinata || (opz.b && opz.b.id === trascinata.id)) return;
+      e.preventDefault();
+      pulisci();
+      el.classList.add(compatibile(trascinata.litri, opz.rip.tipo) ? "bersaglio" : "vietato");
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("bersaglio", "vietato"));
+    el.addEventListener("drop", e => {
+      e.preventDefault();
+      const id = parseInt(e.dataTransfer.getData("text/plain"), 10);
+      pulisci();
+      if (!id || (opz.b && opz.b.id === id)) return;
+      impostaValore({ azione: "sposta", bottiglia: id, ripiano: opz.rip.id, posto: opz.posto });
+    });
+  }
+  return el;
+}
+
+function pulisci() {
+  document.querySelectorAll(".bersaglio, .vietato").forEach(x => x.classList.remove("bersaglio", "vietato"));
+}
+
+function conteggi(lista, colori) {
+  const c = {};
+  lista.forEach(b => { c[b.tipologia] = (c[b.tipologia] || 0) + 1; });
+  return Object.keys(c).map(t => `<span><span class="pallino" style="background:${colori[t] || colori["Altro"]}"></span>${c[t]}</span>`).join("");
+}
+
+function disegna() {
+  const d = DATI, colori = d.colori;
+  const app = document.getElementById("app");
+  app.innerHTML = "";
+  const larghezza = Math.max(320, app.clientWidth - 32);
+
+  const tit = document.createElement("div");
+  tit.className = "titolo";
+  tit.innerHTML = `<span>${esc(d.contenitore.toUpperCase())}</span>`;
+  app.appendChild(tit);
+  const mobile = document.createElement("div");
+  mobile.className = "mobile";
+  app.appendChild(mobile);
+  // Fuori cantina / da posizionare: in alto, fuori dal mobile (solo se ci sono bottiglie)
+  if (d.mostra_fuori !== false && (d.fuori || []).length) {
+    const Wf = Math.min(d.zoom * 0.55, larghezza / 8), bwf = Wf * 0.72, Lf = Wf * 1.95;
+    const fs = Math.max(8, Math.min(12, bwf / 8.5));
+    const fz = document.createElement("div");
+    fz.className = "fuori";
+    fz.innerHTML = `<h4><span>🚪 Fuori cantina / da posizionare</span><small>${(d.fuori || []).length} bottiglie · ` +
+                   `clic per selezionarne una e poi clic sul posto, oppure trascinala</small></h4>`;
+    const lista = document.createElement("div");
+    lista.className = "lista";
+    lista.style.gap = "8px " + (Wf - bwf) + "px";
+    (d.fuori || []).forEach(b => lista.appendChild(creaSlot({ b, w: bwf, h: Lf, stoccaggio: true, fuori: true, colori, fs })));
+    if (!(d.fuori || []).length) {
+      const m = document.createElement("div");
+      m.className = "vuota-msg"; m.textContent = "Nessuna bottiglia fuori cantina. Trascina qui (o fuori dalla mappa) una bottiglia per toglierla.";
+      lista.appendChild(m);
+    }
+    fz.appendChild(lista);
+    fz.addEventListener("dragover", e => {
+      if (!trascinata || trascinata.fuori) return;
+      e.preventDefault(); fz.classList.add("bersaglio");
+    });
+    fz.addEventListener("dragleave", e => { if (!fz.contains(e.relatedTarget)) fz.classList.remove("bersaglio"); });
+    fz.addEventListener("drop", e => {
+      e.preventDefault(); fz.classList.remove("bersaglio");
+      const id = parseInt(e.dataTransfer.getData("text/plain"), 10);
+      if (id && trascinata && !trascinata.fuori) impostaValore({ azione: "fuori", bottiglia: id });
+    });
+    app.insertBefore(fz, tit);
+  }
+
+
+
+  d.ripiani.forEach(rip => {
+    const testaCoda = rip.disposizione === "Testa-coda";
+    const n = rip.posti;
+    // passo orizzontale W: in testa-coda ogni "coppia" occupa W
+    const colonne = testaCoda ? Math.ceil(n / 2) + 0.5 : n * 0.78 + 0.22;
+    const W = Math.min(d.zoom, larghezza / colonne);
+    const bw = W * 0.72, L = W * 1.95;               // larghezza e lunghezza bottiglia
+    const H = testaCoda ? L * 1.42 : L;               // altezza ripiano
+    const fs = Math.max(9, Math.min(14, bw / 8.5));
+
+    const area = document.createElement("div");
+    area.className = "ripiano";
+    area.style.height = (H + 12) + "px";
+    area.style.width = (testaCoda ? colonne * W : n * W * 0.78 + W * 0.22) + "px";
+    for (let p = 1; p <= n; p++) {
+      const b = rip.bottiglie[String(p)] || null;
+      let left, top, capovolta = false, orient = "";
+      if (testaCoda) {
+        const k = Math.floor((p - 1) / 2);
+        if (p % 2 === 1) { left = k * W + (W - bw) / 2; top = H - L + 6; orient = "fondo"; }
+        else { left = k * W + W / 2 + (W - bw) / 2; top = 6; capovolta = true; orient = "collo"; }
+      } else {
+        left = (p - 1) * W * 0.78 + (W - bw) / 2; top = 6;
+      }
+      area.appendChild(creaSlot({ b, w: bw, h: L, left, top, capovolta, rip, posto: p, orient, colori, fs }));
+    }
+    mobile.appendChild(area);
+    const banda = document.createElement("div");
+    banda.className = "banda";
+    const presenti = Object.values(rip.bottiglie);
+    banda.innerHTML = `<div>${esc(rip.nome)}<small>${rip.tipo === "Magnum" ? "Magnum · " : ""}${esc(rip.disposizione)}</small></div>
+                       <div class="conte">${conteggi(presenti, colori)}<span>${presenti.length}/${n}</span></div>`;
+    mobile.appendChild(banda);
+  });
+
+
+  // Zona di stoccaggio: si comporta come un ripiano in più, in fondo al mobile
+  if (d.mostra_stoccaggio) {
+    const Ws = Math.min(d.zoom, larghezza / 4.5), bws = Ws * 0.72, Ls = Ws * 1.95;
+    const fs = Math.max(9, Math.min(14, bws / 8.5));
+    const st = document.createElement("div");
+    st.className = "stoccaggio";
+    const lista = document.createElement("div");
+    lista.className = "lista";
+    lista.style.gap = "10px " + (Ws - bws) + "px";
+    d.stoccaggio.forEach(b => lista.appendChild(creaSlot({ b, w: bws, h: Ls, stoccaggio: true, colori, fs })));
+    // un posto vuoto sempre disponibile, come bersaglio del trascinamento
+    const libero = creaSlot({ b: null, w: bws, h: Ls, stoccaggio: true, colori, fs });
+    libero.title = "Trascina qui una bottiglia per toglierla dai ripiani (resta in cantina)";
+    libero.querySelector(".piu").style.top = (Ls * 0.62) + "px";
+    lista.appendChild(libero);
+    st.appendChild(lista);
+    st.addEventListener("dragover", e => {
+      if (!trascinata || d.stoccaggio.some(b => b.id === trascinata.id)) return;
+      e.preventDefault(); st.classList.add("bersaglio");
+    });
+    st.addEventListener("dragleave", e => { if (!st.contains(e.relatedTarget)) st.classList.remove("bersaglio"); });
+    st.addEventListener("drop", e => {
+      e.preventDefault(); st.classList.remove("bersaglio");
+      const id = parseInt(e.dataTransfer.getData("text/plain"), 10);
+      if (id && !d.stoccaggio.some(b => b.id === id)) impostaValore({ azione: "stocca", bottiglia: id });
+    });
+    mobile.appendChild(st);
+    const banda = document.createElement("div");
+    banda.className = "banda";
+    banda.innerHTML = `<div>Zona di stoccaggio<small>senza posti numerati</small></div>
+                       <div class="conte">${conteggi(d.stoccaggio, colori)}<span>${d.stoccaggio.length} bottiglie</span></div>`;
+    mobile.appendChild(banda);
+  }
+
+  const aiuto = document.createElement("div");
+  aiuto.className = "aiuto";
+  aiuto.textContent = "Trascina una bottiglia su un posto libero per spostarla, su un'altra bottiglia per scambiarle, " +
+                      "nella Zona di stoccaggio (in fondo) per toglierla dai ripiani, fuori dalla mappa (o sulla zona 🚪 che compare in alto) " +
+                      "per toglierla dalla cantina. Bottiglie fuori cantina o in stoccaggio: clic per selezionarle e poi clic sul posto. " +
+                      "Clic su una bottiglia in cantina: scheda (stappa, modifica). " +
+                      "Clic su un posto vuoto: scegli cosa metterci.";
+  app.appendChild(aiuto);
+  if (selezionata && !(d.fuori || []).concat(d.stoccaggio || []).some(b => b.id === selezionata.id)) selezionata = null;
+  aggiornaSelezione();
+  aggiornaAltezza();
+}
+new ResizeObserver(aggiornaAltezza).observe(document.getElementById("app"));
+(function () {
+  const pf = document.getElementById("portaFuori");
+  pf.addEventListener("dragover", e => { if (trascinata) { e.preventDefault(); pf.classList.add("sopra"); } });
+  pf.addEventListener("dragleave", () => pf.classList.remove("sopra"));
+  pf.addEventListener("drop", e => {
+    e.preventDefault();
+    pf.classList.remove("attivo", "sopra");
+    const id = parseInt(e.dataTransfer.getData("text/plain"), 10);
+    if (id && trascinata) impostaValore({ azione: trascinata.fuori ? "consuma" : "fuori", bottiglia: id });
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+# Configurazione del servizio su Render (Blueprint).
+# Il codice viene da GitHub; i DATI stanno sul disco permanente /var/data.
+services:
+  - type: web
+    name: gestionale-marco
+    runtime: python
+    region: frankfurt
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python avvio_cloud.py
+    healthCheckPath: /_stcore/health
+    autoDeploy: true
+    disk:
+      name: dati
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.5"
+      - key: GESTIONALE_CLOUD
+        value: "1"
+      - key: GESTIONALE_DATI
+        value: /var/data
+      - key: AUTH_COOKIE_SECRET
+        generateValue: true
+      # Da compilare nella dashboard di Render (non stanno nel codice):
+      - key: GESTIONALE_UTENTI      # email Google autorizzate, separate da virgola
+        sync: false
+      - key: AUTH_CLIENT_ID         # credenziali OAuth di Google
+        sync: false
+      - key: AUTH_CLIENT_SECRET
+        sync: false
+      - key: AUTH_REDIRECT_URI      # https://<indirizzo-app>.onrender.com/oauth2callback
+        sync: false

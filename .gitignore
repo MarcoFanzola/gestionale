@@ -1,0 +1,21 @@
+# DATI: non vanno mai su GitHub (restano sul PC / sul disco di Render)
+*.db
+*.db-journal
+archivio_documenti/
+inbox_da_mobile/
+backup_db/
+etichette/
+fasi_vita/
+valori_mercato/
+log/
+*.xlsx
+*.zip
+
+# Segreti e file locali
+.streamlit/secrets.toml
+*.lnk
+
+# File temporanei di Python
+__pycache__/
+*.pyc
+.venv/

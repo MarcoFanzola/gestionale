@@ -1,0 +1,220 @@
+"""
+app.py - Punto di ingresso del Gestionale personale.
+
+Avvio:  streamlit run app.py
+
+Architettura a plugin: ogni file .py dentro modules/ (che non inizi con "_")
+viene scoperto automaticamente e aggiunto al menu laterale, purché definisca:
+
+    MODULE_INFO = {"titolo": "...", "icona": "🔖", "ordine": 50}
+    def render(): ...                # disegna la pagina del modulo
+    def init_db(conn): ...           # (facoltativo) crea le proprie tabelle
+
+Per aggiungere un modulo basta copiare modules/_modello_modulo.py con un nuovo
+nome: non serve modificare questo file.
+"""
+from __future__ import annotations
+
+import importlib
+import os
+import pkgutil
+import threading
+import traceback
+from pathlib import Path
+
+import streamlit as st
+
+import accesso
+import archivio_dati
+import database as db
+import inbox
+
+_ASSETS = Path(__file__).resolve().parent / "assets"
+_ICONA = _ASSETS / "icona.png"
+
+st.set_page_config(
+    page_title="Gestionale personale",
+    page_icon=str(_ICONA) if _ICONA.exists() else "🗂️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+PAGINA_INBOX = "__inbox__"
+
+# Versione online: accesso con Google riservato alle email autorizzate (sul PC non fa nulla)
+accesso.richiedi_accesso(_ICONA)
+
+
+# --------------------------------------------------------------------------
+# Scoperta automatica dei moduli
+# --------------------------------------------------------------------------
+def scopri_moduli():
+    import modules
+
+    trovati, errori = [], []
+    for info in pkgutil.iter_modules(modules.__path__):
+        if info.name.startswith("_"):
+            continue  # file di modello / privati
+        try:
+            mod = importlib.import_module(f"modules.{info.name}")
+        except Exception:
+            errori.append((info.name, traceback.format_exc()))
+            continue
+        meta = getattr(mod, "MODULE_INFO", None)
+        if not isinstance(meta, dict) or not callable(getattr(mod, "render", None)):
+            errori.append((info.name, "Manca MODULE_INFO (dict) o la funzione render()."))
+            continue
+        meta = {"id": info.name, "titolo": info.name, "icona": "📦", "ordine": 100, **meta}
+        trovati.append((meta, mod))  # i moduli "nascosti" vengono inizializzati ma non vanno nel menu
+    trovati.sort(key=lambda x: (x[0]["ordine"], x[0]["titolo"]))
+    return trovati, errori
+
+
+@st.cache_resource(show_spinner="Preparazione database…")
+def inizializza(ids_moduli: tuple, _moduli: list):
+    """Eseguita una volta per server (e di nuovo se cambia l'elenco dei moduli)."""
+    db.init_core()
+    errori = []
+    for meta, mod in _moduli:
+        funzione = getattr(mod, "init_db", None)
+        if callable(funzione):
+            try:
+                db.init_modulo(funzione)
+            except Exception:
+                errori.append((meta["id"], traceback.format_exc()))
+    if not db.IN_CLOUD:
+        try:
+            import collegamenti
+            collegamenti.assicura_in_background()   # menu Start e desktop (solo sul PC)
+        except Exception:
+            errori.append(("collegamenti", traceback.format_exc()))
+    try:
+        db.backup_giornaliero()
+    except Exception:
+        errori.append(("backup", traceback.format_exc()))
+    return errori
+
+
+moduli, errori_import = scopri_moduli()
+errori_init = inizializza(tuple(m["id"] for m, _ in moduli), moduli)
+per_id = {m["id"]: (m, mod) for m, mod in moduli}
+
+# --------------------------------------------------------------------------
+# Menu laterale
+# --------------------------------------------------------------------------
+# Pagina in italiano e "da non tradurre": niente proposta di traduzione del browser
+st.html("""<script>
+  const d = document;
+  d.documentElement.lang = "it";
+  d.documentElement.setAttribute("translate", "no");
+  if (!d.querySelector('meta[name="google"]')) {
+    const m = d.createElement("meta"); m.name = "google"; m.content = "notranslate"; d.head.appendChild(m);
+  }
+  // App installabile sul telefono (Android: menu di Chrome > "Installa app")
+  const aggiungi = (tag, attr) => {
+    const sel = tag + Object.entries(attr).filter(([k]) => k !== "href" && k !== "content")
+                                     .map(([k, v]) => `[${k}="${v}"]`).join("");
+    if (d.head.querySelector(sel)) return;
+    const e = d.createElement(tag); Object.entries(attr).forEach(([k, v]) => e.setAttribute(k, v)); d.head.appendChild(e);
+  };
+  aggiungi("link", {rel: "manifest", href: "/app/static/manifest.json"});
+  aggiungi("link", {rel: "apple-touch-icon", href: "/app/static/apple-touch-icon.png"});
+  aggiungi("meta", {name: "theme-color", content: "#1b2440"});
+  aggiungi("meta", {name: "mobile-web-app-capable", content: "yes"});
+  aggiungi("meta", {name: "apple-mobile-web-app-title", content: "Gestionale"});
+</script>""", unsafe_allow_javascript=True)
+
+# Impaginazione più compatta ed elegante: meno spazio in alto, titoli più sobri
+st.html("""<style>
+  header[data-testid="stHeader"] { height: 2.25rem; background: transparent; }
+  .stMainBlockContainer, .block-container { padding-top: 1.6rem !important; padding-bottom: 2rem !important; }
+  h1 { font-size: 1.85rem !important; font-weight: 600 !important; letter-spacing: -0.01em;
+       padding: 0 0 .35rem 0 !important; margin: 0 !important; line-height: 1.2 !important; }
+  h1 + div, h1 ~ div { margin-top: 0; }
+  [data-testid="stHeadingWithActionElements"] { border-bottom: 1px solid rgba(123,30,58,.18); margin-bottom: .5rem; }
+  [data-testid="stMetricValue"] { font-size: 1.85rem !important; font-weight: 500; }
+  [data-testid="stMetricLabel"] p { font-size: .86rem; color: #6b6b6b; }
+  hr { margin: .6rem 0 1rem 0 !important; }
+  [data-testid="stSidebarHeader"] { padding-bottom: .25rem; }
+  [data-testid="stSidebarUserContent"] { padding-top: .5rem; }
+  [data-testid="stSidebarUserContent"] h2 { font-size: 1.25rem !important; font-weight: 600 !important; }
+</style>""")
+
+if _ICONA.exists():
+    st.logo(str(_ICONA), size="large")
+with st.sidebar:
+    st.markdown("## Gestionale personale")
+    n_inbox = inbox.conta_file()
+
+    opzioni = [m["id"] for m, _ in moduli if not m.get("nascosto")] + [PAGINA_INBOX]
+
+    def etichetta(pid: str) -> str:
+        if pid == PAGINA_INBOX:
+            return f"📥 Inbox da mobile ({n_inbox})" if n_inbox else "📥 Inbox da mobile"
+        m = per_id[pid][0]
+        return f"{m['icona']} {m['titolo']}"
+
+    if st.session_state.get("pagina") not in opzioni:
+        st.session_state["pagina"] = opzioni[0]
+    pagina = st.radio("Sezioni", opzioni, format_func=etichetta, key="pagina",
+                      label_visibility="collapsed")
+
+    if n_inbox:
+        st.info(f"📲 {n_inbox} file in arrivo dallo smartphone da smistare.")
+
+    for nome, err in errori_import + errori_init:
+        with st.expander(f"⚠️ Problema nel modulo '{nome}'"):
+            st.code(err)
+
+    st.divider()
+    with st.expander("ℹ️ Sistema"):
+        accesso.pannello_utente()
+        st.caption(("Versione online" if db.IN_CLOUD else f"Versione sul PC · cartella `{db.BASE_DIR.name}`")
+                   + " · Database: `gestionale.db` · Backup automatici giornalieri")
+        if st.button("💾 Crea backup ora"):
+            from datetime import datetime
+            dest = db.backup(f"gestionale_manuale_{datetime.now():%Y%m%d_%H%M%S}.db")
+            st.success(f"Backup creato: {dest.name}" if dest else "Database non ancora presente.")
+        if st.button("📦 Prepara il file con tutti i dati",
+                     help="Database, etichette, fasi di vita, valori di mercato e documenti in un unico .zip: "
+                          "serve come backup completo o per trasferire i dati tra PC e versione online."):
+            st.session_state["_pacchetto_dati"] = (archivio_dati.esporta(), archivio_dati.nome_file())
+        if st.session_state.get("_pacchetto_dati"):
+            dati_zip, nome_zip = st.session_state["_pacchetto_dati"]
+            st.download_button(f"⬇️ Scarica {nome_zip} ({len(dati_zip) / 1e6:.1f} MB)", dati_zip, nome_zip,
+                               mime="application/zip", type="primary")
+        with st.popover("⬆️ Ripristina da un file di dati"):
+            st.caption("Sostituisce TUTTI i dati attuali con quelli del file (prima viene fatto un backup "
+                       "di sicurezza del database).")
+            caricato = st.file_uploader("File .zip esportato dal Gestionale", type=["zip"], key="ripristino_zip")
+            if caricato is not None:
+                try:
+                    riep = archivio_dati.controlla(caricato.getvalue())
+                    st.info(f"File valido: {riep['bottiglie']} bottiglie disponibili, {riep['etichette']} etichette, "
+                            f"{riep['file']} file in tutto.")
+                    if st.checkbox("Confermo: sostituisci i dati attuali", key="ripristino_ok") and \
+                            st.button("Ripristina ora", type="primary", key="ripristino_vai"):
+                        archivio_dati.ripristina(caricato.getvalue())
+                        st.cache_resource.clear()
+                        st.cache_data.clear()
+                        st.success("Dati ripristinati. Ricarico l'app…")
+                        st.rerun()
+                except ValueError as e:
+                    st.error(str(e))
+        if not db.IN_CLOUD and st.button("⏻ Chiudi l'app",
+                                         help="Spegne il Gestionale. Per riaprirlo usa il collegamento nel menu Start."):
+            st.success("Gestionale chiuso: puoi chiudere questa finestra.")
+            threading.Timer(1.5, os._exit, args=(0,)).start()
+
+# --------------------------------------------------------------------------
+# Pagina selezionata
+# --------------------------------------------------------------------------
+if pagina == PAGINA_INBOX:
+    inbox.render(moduli)
+else:
+    meta, mod = per_id[pagina]
+    try:
+        mod.render()
+    except Exception:
+        st.error(f"Errore nel modulo **{meta['titolo']}**")
+        st.code(traceback.format_exc())
