@@ -159,6 +159,10 @@ def leggi_conto_mediobanca(file) -> list[MovBanca]:
         tl = testo.lower()
         if "fanzola marco" in tl.replace("  ", " ") and ("bonif" in tl or "girofondi" in tl):
             m.escluso = "Giroconto da/verso un tuo altro conto"
+        elif importo < 0 and any(k in tl for k in ("cedol", "dividend", "proventi", "interess")):
+            m.descrizione, m.categoria = testo.upper()[:70], "Rendite finanziarie"
+        elif importo < 0 and "stipend" in tl:
+            m.descrizione, m.categoria = testo.upper()[:70], "Stipendio"
         elif tl.startswith("titoli - sott") or "acquisto" in tl or "pac" in tl.split():
             nome = testo.split(" - ")[-1].strip()
             m.descrizione, m.categoria = f"SOTTOSCRIZIONE - {nome}".upper()[:70], "Investimenti"

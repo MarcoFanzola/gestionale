@@ -722,7 +722,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
         righe = []
         for m in ris["mancanti"]:
             cat = m.categoria or suggerisci_categoria(m.descrizione) or "Altro"
-            if m.importo < 0:
+            if m.importo < 0 and cat not in ("Rendite finanziarie", "Stipendio", "Altre entrate"):
                 cat = "Rimborsi"
             righe.append({"aggiungi": True, "data": m.data, "descrizione": m.descrizione or m.testo[:70].upper(),
                           "importo": round(abs(m.importo), 2), "metodo": m.metodo, "categoria": cat,
