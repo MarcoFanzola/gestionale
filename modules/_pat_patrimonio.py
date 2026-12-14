@@ -52,6 +52,10 @@ def init_db(conn):
                        ("riscatto", "REAL")):
         if nome not in colonne:
             conn.execute(f"ALTER TABLE pat_valori ADD COLUMN {nome} {tipo}")
+    # P-Plan Fineco: dalle Polizze al Fondo pensione (anche negli aggiornamenti già salvati)
+    conn.execute("""UPDATE pat_valori SET voce='Fondo pensione / TFR', dettaglio=?
+                    WHERE voce='Polizze' AND dettaglio='Polizze assicurative'
+                      AND istituto_id IN (SELECT id FROM pat_istituti WHERE nome='Fineco')""", (P_PLAN,))
 
 
 # --------------------------------------------------------------------------
@@ -158,6 +162,10 @@ def _euro0(x) -> str:
 # --------------------------------------------------------------------------
 # Lettura dei file delle banche
 # --------------------------------------------------------------------------
+# La riga "Polizze" del Patrimonio totale Fineco è il P-Plan: un piano pensionistico individuale (PIP, art. 9-ter
+# D.Lgs. 124/93) di Cisalpina Previdenza, quindi va tra i fondi pensione e non tra le polizze di risparmio.
+P_PLAN = "P-Plan 6065 · Cisalpina Previdenza (PIP) · Profilo Attivo"
+
 _FINECO_VOCI = {"azioni, etf e certificati": "Azioni ed ETF", "obbligazioni": "Obbligazioni",
                 "fondi e sicav": "Fondi e Sicav"}
 
@@ -185,7 +193,7 @@ def leggi_fineco(file, nome_file: str = "") -> dict:
         elif e in _FINECO_VOCI and dossier:
             voci.append((_FINECO_VOCI[e], dossier, valore or 0))
         elif e.startswith("polizze"):
-            voci.append(("Polizze", "Polizze assicurative", valore or 0))
+            voci.append(("Fondo pensione / TFR", P_PLAN, valore or 0))
         elif e.startswith("totale operazioni in corso") and valore:
             voci.append(("Altro", "Operazioni in corso", valore))
     m = re.search(r"(20\d{2})(\d{2})(\d{2})", nome_file or "")
@@ -399,6 +407,22 @@ def leggi_file_patrimonio(file, nome_file: str) -> dict:
         dati["istituto"] = "Fineco"
     dati["voci"] = [_normalizza(v) for v in dati["voci"]]
     return dati
+
+
+def completa_quote(istituto: str, voci: list[tuple]) -> tuple[list[tuple], list[str]]:
+    """Se il file dà solo il controvalore di un prodotto per cui avevi già inserito le quote (es. il P-Plan nel
+    file Fineco), tengo le quote e ricavo il valore quota = controvalore / quote."""
+    precedenti = {(v[0], v[1] or ""): v[4] for v in voci_ultima_fotografia(istituto)}
+    nuove, completati = [], []
+    for v in voci:
+        extra = dict(v[4]) if len(v) > 4 and v[4] else {}
+        prima = precedenti.get((v[0], v[1] or ""), {})
+        q = _f(prima.get("quote"))
+        if not _f(extra.get("quote")) and q and _f(v[2]) and (prima.get("valuta_prezzo") or v[3]) == v[3]:
+            extra.update({"quote": q, "prezzo": round(float(v[2]) / q, 4), "valuta_prezzo": v[3]})
+            completati.append(v[1] or v[0])
+        nuove.append((v[0], v[1], v[2], v[3], extra))
+    return nuove, completati
 
 
 def leggi_files_patrimonio(files) -> dict:
@@ -709,6 +733,11 @@ def _aggiorna() -> None:
             if nome != letto["istituto"]:
                 st.info(f"I file sono di **{letto['istituto']}**: i valori verranno salvati per questo istituto.")
             nome = letto["istituto"]
+            letto["voci"], completati = completa_quote(nome, letto["voci"])
+            if completati:
+                st.info("Quote riprese dall'aggiornamento precedente (valore quota ricalcolato dal controvalore) "
+                        "per: " + ", ".join(completati) + ". Se nel frattempo hai versato, correggi le quote "
+                        "nella tabella.")
             if letto.get("avviso"):
                 st.info(letto["avviso"])
         except Exception as e:
