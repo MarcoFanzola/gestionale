@@ -93,20 +93,28 @@ def _cerca_rimborso(p: dict) -> dict | None:
 
 
 def _cerca_spesa(f: dict, usate: set) -> dict | None:
-    """Spesa registrata per la fattura: stesso importo, pagata tra 15 giorni prima e 90 giorni dopo la data
-    della fattura; preferisco la categoria Salute e la data più vicina."""
+    """Spesa registrata per la fattura, pagata tra 15 giorni prima e 90 giorni dopo la data della fattura.
+    Prima cerco l'importo esatto (meglio se in Salute, data più vicina); se non c'è, accetto una spesa di
+    Salute con importo simile (differenza fino a 2 € o al 3%: es. fattura 106,10 pagata 107,00)."""
     da = (f["data_fattura"] - timedelta(days=15)).isoformat()
     a = (f["data_fattura"] + timedelta(days=90)).isoformat()
+    tolleranza = max(2.0, f["richiesto"] * 0.03)
     righe = db.leggi("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria FROM pat_movimenti m
                         JOIN pat_categorie c ON c.id=m.categoria_id
-                        WHERE c.tipo='Spesa corrente' AND abs(m.importo - ?) < 0.01 AND m.data BETWEEN ? AND ?""",
-                     (f["richiesto"], da, a))
+                        WHERE c.tipo='Spesa corrente' AND abs(m.importo - ?) <= ? AND m.data BETWEEN ? AND ?""",
+                     (f["richiesto"], tolleranza, da, a))
     righe = [r for r in righe if r["id"] not in usate]
-    if not righe:
-        return None
-    righe.sort(key=lambda r: (r["categoria"] != CATEGORIA,
-                              abs((date.fromisoformat(r["data"]) - f["data_fattura"]).days)))
-    return righe[0]
+
+    def giorni(r):
+        return abs((date.fromisoformat(r["data"]) - f["data_fattura"]).days)
+
+    esatte = [r for r in righe if abs(r["importo"] - f["richiesto"]) < 0.01]
+    if esatte:
+        return min(esatte, key=lambda r: (r["categoria"] != CATEGORIA, giorni(r)))
+    simili = [r for r in righe if r["categoria"] == CATEGORIA]
+    if simili:
+        return min(simili, key=lambda r: (giorni(r), abs(r["importo"] - f["richiesto"])))
+    return None
 
 
 def anteprima(pratiche: list[dict]) -> tuple[pd.DataFrame, list[dict]]:
@@ -124,6 +132,8 @@ def anteprima(pratiche: list[dict]) -> tuple[pd.DataFrame, list[dict]]:
                           "Pagato": f["richiesto"], "Rimborsato": f["liquidato"],
                           "Costo netto": round(f["richiesto"] - f["liquidato"], 2),
                           "Spesa collegata": (f"{date.fromisoformat(spesa['data']):%d/%m/%Y} {spesa['descrizione']}"
+                                              + ("" if abs(spesa["importo"] - f["richiesto"]) < 0.01 else
+                                                 f" (pagati {_it(spesa['importo'])} €)")
                                               if spesa else "— non trovata (il rimborso riduce comunque la "
                                                             "categoria Salute)")})
         piano.append({"pratica": p, "rimborso": rimborso, "voci": voci})
@@ -154,7 +164,7 @@ def applica(piano: list[dict], metodo_id: int | None, categoria_id: int) -> tupl
                 if spesa:
                     collegate += 1
                     nota_spesa = (f"Rimborsata dal FASI per {_it(f['liquidato'])} € (pratica {p['pratica']}): "
-                                  f"costo netto {_it(f['richiesto'] - f['liquidato'])} €")
+                                  f"costo netto {_it(spesa['importo'] - f['liquidato'])} €")
                     conn.execute("UPDATE pat_movimenti SET note = CASE WHEN note IS NULL OR note='' THEN ? "
                                  "WHEN instr(note, ?) > 0 THEN note ELSE note || ' · ' || ? END WHERE id=?",
                                  (nota_spesa, f"pratica {p['pratica']}", nota_spesa, spesa["id"]))
