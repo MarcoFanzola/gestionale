@@ -537,14 +537,16 @@ def _riquadro_verifica(sospetti: pd.DataFrame, titolo: str, spiegazione: str, co
         return
     SPOSTA, OK = f"{icona} Sposta in {categoria}", "✅ È corretta così"
     with st.expander(f"{titolo} ({len(sospetti)} · {_euro(sospetti['importo'].sum())})", expanded=True):
-        st.caption(spiegazione + " Se invece la categoria attuale è giusta scegli **È corretta così**: il movimento "
-                                 "non verrà più proposto.")
+        st.caption(spiegazione + " Nella prima colonna **Azione** scegli per ogni riga: **Sposta**, oppure **È "
+                                 "corretta così** (il movimento non verrà più proposto), oppure lascia **Decido dopo**. "
+                                 "Poi clicca **Applica**.")
         vista = sospetti[["id", "data", "descrizione", "importo", "categoria", "metodo"]].copy()
-        vista.insert(0, "azione", SPOSTA)
+        vista.insert(0, "azione", DOPO)
         ed = st.data_editor(vista, hide_index=True, width="stretch", key=chiave,
                             disabled=["data", "descrizione", "importo", "categoria", "metodo"],
                             column_config={"azione": st.column_config.SelectboxColumn(
-                                               "Azione", options=[SPOSTA, OK, DOPO], required=True, width="medium"),
+                                               "👉 Azione (scegli)", options=[DOPO, SPOSTA, OK], required=True,
+                                               width="medium"),
                                            "id": None,
                                            "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
                                            "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
