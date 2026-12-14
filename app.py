@@ -174,6 +174,12 @@ st.html("""<style>
   [data-testid="stMetricValue"] { font-size: 1.85rem !important; font-weight: 500; }
   [data-testid="stMetricLabel"] p { font-size: .86rem; color: #6b6b6b; }
   hr { margin: .6rem 0 1rem 0 !important; }
+  /* Tabelle: barre di scorrimento sempre visibili (orizzontale e verticale) */
+  [data-testid="stDataFrame"] .dvn-scroller, [data-testid="stDataFrameResizable"] .dvn-scroller {
+    scrollbar-width: auto !important; scrollbar-color: #9aa0a6 #eef0f2 !important; }
+  [data-testid="stDataFrame"] .dvn-scroller::-webkit-scrollbar { height: 12px; width: 12px; display: block; }
+  [data-testid="stDataFrame"] .dvn-scroller::-webkit-scrollbar-thumb { background: #9aa0a6; border-radius: 6px; }
+  [data-testid="stDataFrame"] .dvn-scroller::-webkit-scrollbar-track { background: #eef0f2; }
   [data-testid="stSidebarHeader"] { padding-bottom: .25rem; }
   [data-testid="stSidebarUserContent"] { padding-top: .5rem; }
   [data-testid="stSidebarUserContent"] h2 { font-size: 1.25rem !important; font-weight: 600 !important; }

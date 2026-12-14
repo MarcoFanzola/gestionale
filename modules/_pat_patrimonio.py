@@ -47,7 +47,9 @@ CREATE INDEX IF NOT EXISTS idx_pat_valori ON pat_valori(istituto_id, data);
 def init_db(conn):
     conn.executescript(SCHEMA)
     colonne = {r[1] for r in conn.execute("PRAGMA table_info(pat_valori)")}
-    for nome, tipo in (("valuta", "TEXT DEFAULT 'EUR'"), ("importo_valuta", "REAL"), ("cambio", "REAL")):
+    for nome, tipo in (("valuta", "TEXT DEFAULT 'EUR'"), ("importo_valuta", "REAL"), ("cambio", "REAL"),
+                       ("quote", "REAL"), ("prezzo", "REAL"), ("valuta_prezzo", "TEXT"), ("controvalore", "REAL"),
+                       ("riscatto", "REAL")):
         if nome not in colonne:
             conn.execute(f"ALTER TABLE pat_valori ADD COLUMN {nome} {tipo}")
 
@@ -213,7 +215,10 @@ def leggi_mediobanca_titoli(file, nome_file: str = "") -> dict:
         # Certificati (basket) -> come Fineco "Azioni, ETF e Certificati"; il resto sono fondi/sicav
         voce = "Azioni ed ETF" if desc.upper().startswith(("BSKT", "CERT")) else "Fondi e Sicav"
         var = str(r.get("Var %", "") or "").strip()
-        voci.append((voce, f"{desc} · {isin}" + (f" · {var}%" if var else ""), _numero_it(r["CTV in Euro"])))
+        extra = {"quote": _numero_it(r.get("Q.tà")), "prezzo": _numero_it(r.get("Prezzo Mercato")),
+                 "valuta_prezzo": str(r.get("Divisa") or "EUR").strip()}
+        voci.append((voce, f"{desc} · {isin}" + (f" · {var}%" if var else ""), _numero_it(r["CTV in Euro"]), "EUR",
+                     extra))
     voci.insert(0, ("Liquidità", "Conto corrente (saldo)", 0.0))
     return {"data": date.today(), "voci": voci, "totale_banca": None, "istituto": "Mediobanca Premier",
             "avviso": "Il file contiene solo i titoli: inserisci a mano il saldo del conto corrente nella riga "
@@ -247,7 +252,12 @@ def leggi_kh_pdf(file, nome_file: str = "") -> dict:
                 importi = _IMPORTO.findall(righe[i + 1])
                 if len(importi) >= 2:
                     valore, valuta = importi[-2]
-                    voci.append(("Fondi e Sicav", f"{nomi.get(m[1], m[1])} · {m[1]}", _num(valore), valuta))
+                    extra = {}
+                    quote = re.match(r"^\s*(\d+(?:\.\d+)?)\s", righe[i + 1])
+                    prezzi = re.findall(r"(\d{1,3}(?: \d{3})*\.\d{6}) ([A-Z]{3})", righe[i + 1])
+                    if quote and prezzi:
+                        extra = {"quote": float(quote[1]), "prezzo": _num(prezzi[-1][0]), "valuta_prezzo": prezzi[-1][1]}
+                    voci.append(("Fondi e Sicav", f"{nomi.get(m[1], m[1])} · {m[1]}", _num(valore), valuta, extra))
         visti = set()
         for m in re.finditer(r"^PÉNZ ([A-Z]{3}) (-?[\d ]+(?:\.\d+)?) [A-Z]{3}", testo, re.M):
             if m[1] not in visti:
@@ -271,6 +281,22 @@ def _euro_it(testo: str) -> float:
     return float(testo.replace(".", "").replace(",", "."))
 
 
+def _comparti_pip(testo: str) -> list[tuple]:
+    """Comparti del PIP Generali alla data più recente: (nome, quote, valore quota, valore)."""
+    inizio = testo.rfind("individuale\n(Euro)\n")
+    fine = testo.find("TOTALE", inizio)
+    if inizio < 0 or fine < 0:
+        return []
+    seg = re.sub(r"\s+", " ", testo[inizio + len("individuale\n(Euro)\n"):fine]).strip()
+    n = r"([\d.]+,\d+)"
+    out = []
+    for m in re.finditer(rf"(.+?) \d+,\d{{2}}% (?:{n} {n} )?([\d.]+,\d{{2}}) \d+,\d{{2}}% (?:{n} {n} )?([\d.]+,\d{{2}})",
+                         seg):
+        quote, prezzo = (_euro_it(m[5]), _euro_it(m[6])) if m[5] else (None, None)
+        out.append((m[1].strip().title().replace("A. G.", "A.G."), quote, prezzo, _euro_it(m[7])))
+    return out
+
+
 def leggi_generali_pdf(file, nome_file: str = "") -> dict:
     """Documenti Generali: riepilogo polizza vita (valore di riscatto), prospetto del fondo pensione PIP
     (posizione individuale), riepilogo polizze LTC (solo copertura: nessun valore nel patrimonio)."""
@@ -285,8 +311,14 @@ def leggi_generali_pdf(file, nome_file: str = "") -> dict:
         giorno = date(int(m[4]), int(m[3]), int(m[2]))
         numero = re.search(r"Adesione N\.: ?(\d+)", t)
         prodotto = "GenerAzione Previdente" if "GenerAzione Previdente" in t else "Piano pensionistico"
-        voci.append(("Fondo pensione / TFR", f"{prodotto} (PIP n. {numero[1] if numero else '?'})",
-                     _euro_it(m[1])))
+        nome_pip = f"{prodotto} (PIP n. {numero[1] if numero else '?'})"
+        comparti = _comparti_pip(testo)
+        if comparti and abs(sum(c[3] for c in comparti) - _euro_it(m[1])) < 1:
+            for nome_c, quote, prezzo, valore in comparti:
+                extra = {"quote": quote, "prezzo": prezzo, "valuta_prezzo": "EUR"} if quote else {}
+                voci.append(("Fondo pensione / TFR", f"{nome_pip} · comparto {nome_c}", valore, "EUR", extra))
+        else:
+            voci.append(("Fondo pensione / TFR", nome_pip, _euro_it(m[1])))
     elif m := re.search(r"Valore di riscatto:\s*€ ?([\d.]+,\d{2})", t):
         nome = re.search(r"Riepilogo della polizza vita (.+?)\s+n° ?(\d+)", re.sub(r"\s+", " ", t))
         quando = re.search(r"alla data del (\d{2})/(\d{2})/(\d{4})", t)
@@ -295,7 +327,7 @@ def leggi_generali_pdf(file, nome_file: str = "") -> dict:
         premi = re.search(r"Totale premi versati:\s*€ ?([\d.]+,\d{2})", t)
         dettaglio = (f"{nome[1].strip()} (n. {nome[2]})" if nome else "Polizza vita") + \
             (f" · premi versati {premi[1]} €" if premi else "")
-        voci.append(("Polizze", dettaglio, _euro_it(m[1])))
+        voci.append(("Polizze", dettaglio, _euro_it(m[1]), "EUR", {"riscatto": _euro_it(m[1])}))
     elif "autosufficienza" in t or "Lungavita" in t:
         nome = re.search(r"Sua polizza (.+?), n\. ?(\d+)", re.sub(r"\s+", " ", t))
         premio = re.search(r"Importo premio (annuale|semestrale)\s*([\d.]+,\d{2})", t)
@@ -323,14 +355,28 @@ def leggi_anima_pdf(file, nome_file: str = "") -> dict:
         raise ValueError("Nel prospetto non trovo la posizione individuale.")
     g, mm, a, valore = max(posizioni, key=lambda x: (x[2], x[1], x[0]))
     comparto = re.search(r"^([A-Z][A-Z0-9 +]+?) 100,00%", testo, re.M)
+    riga_q = re.search(r"^[A-Z][A-Z0-9 +]+? \d+,\d{2}% [\d.]+,\d+ [\d.]+,\d+ [\d.]+,\d{2} \d+,\d{2}% "
+                       r"([\d.]+,\d+) ([\d.]+,\d+) ([\d.]+,\d{2})$", testo, re.M)
     codice = re.search(r"Codice di iscrizione: ?(\d+)", testo)
     dettaglio = "Arti & Mestieri" + (f" · comparto {comparto[1].strip().title()}" if comparto else "") + \
         (f" (iscrizione n. {codice[1]})" if codice else "")
-    return {"data": date(int(a), int(mm), int(g)), "voci": [("Fondo pensione / TFR", dettaglio, _euro_it(valore))],
+    extra = {"quote": _euro_it(riga_q[1]), "prezzo": _euro_it(riga_q[2]), "valuta_prezzo": "EUR"} if riga_q else {}
+    return {"data": date(int(a), int(mm), int(g)),
+            "voci": [("Fondo pensione / TFR", dettaglio, _euro_it(valore), "EUR", extra)],
             "totale_banca": None, "istituto": ISTITUTO_ANIMA,
             "avviso": "Il prospetto è annuale: durante l'anno puoi aggiornare il valore a mano con la posizione "
                       "che vedi sul sito del fondo (scegli questo istituto, la tabella si compila con i valori "
                       "precedenti e cambi solo l'importo)."}
+
+
+def _normalizza(v) -> tuple:
+    """(tipo, dettaglio, importo[, valuta[, extra]]) -> sempre 5 elementi."""
+    v = tuple(v)
+    if len(v) == 3:
+        v = v + ("EUR",)
+    if len(v) == 4:
+        v = v + ({},)
+    return v
 
 
 def leggi_file_patrimonio(file, nome_file: str) -> dict:
@@ -351,7 +397,7 @@ def leggi_file_patrimonio(file, nome_file: str) -> dict:
     else:
         dati = leggi_fineco(file, nome_file)
         dati["istituto"] = "Fineco"
-    dati["voci"] = [tuple(v) + ("EUR",) if len(v) == 3 else tuple(v) for v in dati["voci"]]
+    dati["voci"] = [_normalizza(v) for v in dati["voci"]]
     return dati
 
 
@@ -399,6 +445,8 @@ def ultima_fotografia(df: pd.DataFrame) -> pd.DataFrame:
         cambio, _ = tasso(x.at[i, "valuta"])
         if cambio and not pd.isna(x.at[i, "importo_valuta"]):
             x.at[i, "valore"] = x.at[i, "importo_valuta"] / cambio
+            if "controvalore" in x:
+                x.at[i, "controvalore"] = x.at[i, "valore"]
     return x
 
 
@@ -419,26 +467,58 @@ def patrimonio_totale() -> tuple[float, date | None]:
     return float(u["valore"].sum()), u["data"].max().date()
 
 
+def _f(x) -> float | None:
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(x) or x == 0 else x
+
+
 def salva_fotografia(istituto: str, data_val: date, voci: list[tuple], origine: str,
                      cambi_manuali: dict | None = None) -> None:
-    """voci = (tipo, dettaglio, importo, valuta); gli importi in valuta sono convertiti al cambio BCE."""
+    """voci = (tipo, dettaglio, importo, valuta[, extra]); extra può contenere quote, prezzo, valuta_prezzo e
+    riscatto. Gli importi in valuta sono convertiti al cambio BCE. Se il valore di riscatto è inferiore al
+    controvalore, nel patrimonio entra il riscatto (la differenza resta visibile nel dettaglio prodotti)."""
     righe = []
-    for tipo, dett, importo, valuta in voci:
-        if not importo:
-            continue
+    for voce in voci:
+        tipo, dett, importo, valuta = voce[:4]
+        extra = voce[4] if len(voce) > 4 and voce[4] else {}
+        quote, prezzo = _f(extra.get("quote")), _f(extra.get("prezzo"))
         valuta = valuta or "EUR"
-        cambio = (cambi_manuali or {}).get(valuta) or tasso(valuta)[0]
+        valuta_prezzo = extra.get("valuta_prezzo") or valuta
+        if not _f(importo) and quote and prezzo and valuta_prezzo == valuta:
+            importo = round(quote * prezzo, 2)
+        if not _f(importo):
+            continue
+        cambio = 1.0 if valuta == "EUR" else (cambi_manuali or {}).get(valuta) or tasso(valuta)[0]
         if not cambio:
             raise ValueError(f"Manca il cambio EUR/{valuta}.")
-        righe.append((tipo, dett or None, round(float(importo) / cambio, 2), valuta, float(importo),
-                      None if valuta == "EUR" else cambio))
+        controvalore = round(float(importo) / cambio, 2)
+        riscatto = _f(extra.get("riscatto"))
+        riscatto = round(riscatto / cambio, 2) if riscatto else None
+        valore = min(controvalore, riscatto) if riscatto else controvalore
+        righe.append((tipo, dett or None, valore, valuta, float(importo), None if valuta == "EUR" else cambio,
+                      quote, prezzo, valuta_prezzo if quote else None, controvalore, riscatto))
     with db.connessione() as conn:
         conn.execute("INSERT OR IGNORE INTO pat_istituti (nome) VALUES (?)", (istituto.strip(),))
         iid = conn.execute("SELECT id FROM pat_istituti WHERE nome=?", (istituto.strip(),)).fetchone()[0]
         conn.execute("DELETE FROM pat_valori WHERE istituto_id=? AND data=?", (iid, data_val.isoformat()))
         conn.executemany("""INSERT INTO pat_valori (istituto_id, data, voce, dettaglio, valore, valuta,
-                            importo_valuta, cambio, origine) VALUES (?,?,?,?,?,?,?,?,?)""",
+                            importo_valuta, cambio, quote, prezzo, valuta_prezzo, controvalore, riscatto, origine)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                          [(iid, data_val.isoformat(), *r, origine) for r in righe])
+
+
+def voci_ultima_fotografia(istituto: str) -> list[tuple]:
+    """Ultima fotografia di un istituto nel formato di salva_fotografia (per ricopiarla con modifiche)."""
+    righe = db.leggi("""SELECT v.* FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id
+                        WHERE i.nome=? AND v.data=(SELECT MAX(data) FROM pat_valori WHERE istituto_id=i.id)
+                        ORDER BY v.id""", (istituto,))
+    return [(r["voce"], r["dettaglio"], r["importo_valuta"] if r["importo_valuta"] is not None else r["valore"],
+             r["valuta"] or "EUR",
+             {"quote": r["quote"], "prezzo": r["prezzo"], "valuta_prezzo": r["valuta_prezzo"],
+              "riscatto": (r["riscatto"] * (r["cambio"] or 1)) if r["riscatto"] else None}) for r in righe]
 
 
 # --------------------------------------------------------------------------
@@ -494,15 +574,110 @@ def _riepilogo(df: pd.DataFrame) -> None:
             tooltip=[alt.Tooltip("data:T", format="%d/%m/%Y"), alt.Tooltip("totale:Q", format=",.0f")])
         c2.altair_chart(linea.properties(height=260), width="stretch")
 
-    with st.expander("🔍 Dettaglio delle voci"):
-        d = u[["istituto", "voce", "dettaglio", "valore", "valuta", "importo_valuta"]].sort_values(
-            ["istituto", "voce"]).copy()
-        d["In valuta"] = d.apply(lambda r: "" if (r["valuta"] or "EUR") == "EUR" else
-                                 f"{r['importo_valuta']:,.0f} {r['valuta']}".replace(",", "."), axis=1)
-        d = d.drop(columns=["valuta", "importo_valuta"])
-        d.columns = ["Istituto", "Tipo", "Dettaglio", "Valore €", "In valuta"]
-        d["Valore €"] = d["Valore €"].map(_euro)
-        st.dataframe(d, hide_index=True, width="stretch")
+    _prodotti(u)
+
+
+def _prodotti(u: pd.DataFrame) -> None:
+    """Dettaglio dei singoli prodotti per categoria, con quote, valore quota e riscatto."""
+    st.markdown("##### 📦 Dettaglio prodotti")
+    d = u.copy()
+    for k in ("quote", "prezzo", "controvalore", "riscatto"):
+        if k not in d:
+            d[k] = None
+    d["controvalore"] = d["controvalore"].fillna(d["valore"])
+    d["differenza"] = (d["valore"] - d["controvalore"]).where(d["riscatto"].notna())
+    d.loc[d["differenza"].abs() < 0.01, "differenza"] = None
+    categorie = [c for c in VOCI if c in set(d["voce"])] + sorted(set(d["voce"]) - set(VOCI))
+    tot_cat = d.groupby("voce")["valore"].sum()
+    scelta = st.segmented_control("Categoria", categorie, default=categorie[0] if categorie else None,
+                                  key="pp_cat", label_visibility="collapsed",
+                                  format_func=lambda c: f"{c} · {_euro0(tot_cat.get(c, 0))}")
+    if not scelta:
+        return
+    x = d[d["voce"] == scelta].sort_values(["istituto", "valore"], ascending=[True, False])
+    def it(v, dec=2):
+        if v is None or pd.isna(v):
+            return ""
+        testo = f"{v:,.{dec}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return testo.rstrip("0").rstrip(",") if dec > 2 else testo
+
+    x = x.copy()
+    for k in ("quote", "prezzo", "riscatto", "differenza"):
+        x[k] = pd.to_numeric(x[k], errors="coerce")
+    tab = pd.DataFrame({
+        "Prodotto": x["dettaglio"].fillna("").values,
+        "Istituto": x["istituto"].values,
+        "Quote": [it(q, 6) for q in x["quote"]],
+        "Valore quota": [it(p, 6) + ("" if pd.isna(p) or (vp or "EUR") == "EUR" else f" {vp}")
+                         for p, vp in zip(x["prezzo"], x["valuta_prezzo"])],
+        "Controvalore €": [it(v) for v in x["controvalore"]],
+        "Riscatto €": [it(v) for v in x["riscatto"]],
+        "Nel patrimonio €": [it(v) for v in x["valore"]],
+        "Differenza €": [it(v) for v in x["differenza"]],
+        "Aggiornato al": x["data"].dt.strftime("%d/%m/%Y").values})
+    numeriche = ["Quote", "Valore quota", "Controvalore €", "Riscatto €", "Nel patrimonio €", "Differenza €"]
+    stile = (tab.style
+             .set_properties(subset=numeriche, **{"text-align": "right"})
+             .apply(lambda r: ["background-color:#fde2e1;color:#8a1c1c" if r["Differenza €"] and
+                               c in ("Riscatto €", "Differenza €", "Nel patrimonio €") else "" for c in r.index],
+                    axis=1))
+    st.dataframe(stile, hide_index=True, width="stretch",
+                 column_config={"Prodotto": st.column_config.TextColumn("Prodotto", width=320),
+                                "Istituto": st.column_config.TextColumn("Istituto", width=90)})
+    ridotti = x[x["differenza"].notna()]
+    if len(ridotti):
+        st.caption(f"🟥 Per {len(ridotti)} prodotti il valore di riscatto è inferiore al controvalore: nel patrimonio "
+                   f"entra il riscatto (differenza totale {_euro(ridotti['differenza'].sum())}).")
+    st.markdown(f"Totale **{scelta}**: **{_euro(x['valore'].sum())}**")
+
+    with st.expander("✏️ Aggiorna a mano quote, valore quota o riscatto"):
+        st.caption("Modifica i valori e salva: per ogni istituto toccato viene registrato un nuovo aggiornamento "
+                   "con la data di oggi (le altre voci restano invariate). Per i prodotti senza quote puoi "
+                   "aggiornare direttamente il controvalore.")
+        ed = pd.DataFrame({"Prodotto": x["dettaglio"].fillna("").values, "Istituto": x["istituto"].values,
+                           "Quote": x["quote"].astype(float).values, "Valore quota": x["prezzo"].astype(float).values,
+                           "Controvalore": pd.to_numeric(x["importo_valuta"].fillna(x["controvalore"]),
+                                                         errors="coerce").values,
+                           "Valuta": x["valuta"].fillna("EUR").values,
+                           "Riscatto": x["riscatto"].astype(float).values})
+        nuovo = st.data_editor(ed, hide_index=True, width="stretch", key=f"pp_edq_{scelta}",
+                               disabled=["Istituto", "Prodotto", "Valuta"],
+                               column_config={"Prodotto": st.column_config.TextColumn("Prodotto", width=320),
+                                              "Quote": st.column_config.NumberColumn("Quote", format="localized",
+                                                                                     step=0.000001),
+                                              "Valore quota": st.column_config.NumberColumn(
+                                                  "Valore quota", format="localized", step=0.000001),
+                                              "Controvalore": st.column_config.NumberColumn(
+                                                  "Controvalore", format="localized", step=0.01,
+                                                  help="Ricalcolato da quote × valore quota se li modifichi"),
+                                              "Riscatto": st.column_config.NumberColumn("Riscatto", format="localized",
+                                                                                        step=0.01)})
+        cambiate = [i for i in range(len(ed)) if any(
+            not ((pd.isna(ed.iloc[i][k]) and pd.isna(nuovo.iloc[i][k])) or ed.iloc[i][k] == nuovo.iloc[i][k])
+            for k in ("Quote", "Valore quota", "Controvalore", "Riscatto"))]
+        if st.button(f"💾 Salva {len(cambiate)} modifiche" if cambiate else "💾 Salva", disabled=not cambiate,
+                     key=f"pp_salvaq_{scelta}"):
+            for ist in sorted({ed.iloc[i]["Istituto"] for i in cambiate}):
+                voci = voci_ultima_fotografia(ist)
+                for i in cambiate:
+                    if ed.iloc[i]["Istituto"] != ist:
+                        continue
+                    r_old, r_new = ed.iloc[i], nuovo.iloc[i]
+                    q, pz = _f(r_new["Quote"]), _f(r_new["Valore quota"])
+                    quote_cambiate = (_f(r_old["Quote"]), _f(r_old["Valore quota"])) != (q, pz)
+                    importo = round(q * pz, 2) if (q and pz and quote_cambiate) else _f(r_new["Controvalore"])
+                    for k, vv in enumerate(voci):
+                        if vv[0] == scelta and (vv[1] or "") == r_old["Prodotto"]:
+                            extra = dict(vv[4])
+                            extra.update({"quote": q, "prezzo": pz, "riscatto": _f(r_new["Riscatto"])})
+                            if q and not extra.get("valuta_prezzo"):
+                                extra["valuta_prezzo"] = vv[3]
+                            voci[k] = (vv[0], vv[1], importo, vv[3], extra)
+                            break
+                salva_fotografia(ist, date.today(), voci, "aggiornamento manuale quote")
+            st.session_state.setdefault("_pat_flash", []).append(
+                (f"Valori aggiornati al {date.today():%d/%m/%Y}", "🏦"))
+            st.rerun()
 
 
 def _aggiorna() -> None:
@@ -541,25 +716,46 @@ def _aggiorna() -> None:
     data_val = c2.date_input("Valori al", value=letto["data"] if letto else date.today(), format="DD/MM/YYYY",
                              key=f"pp_data_{v}_{letto['data'] if letto else ''}")
 
-    colonne = ["Tipo", "Dettaglio", "Importo", "Valuta"]
+    colonne = ["Tipo", "Dettaglio", "Quote", "Valore quota", "Valuta quota", "Importo", "Valuta", "Riscatto"]
+
+    def _riga(v):
+        x = v[4] if len(v) > 4 and v[4] else {}
+        return (v[0], v[1], _f(x.get("quote")), _f(x.get("prezzo")),
+                x.get("valuta_prezzo") or (v[3] if _f(x.get("quote")) else None), v[2], v[3] or "EUR",
+                _f(x.get("riscatto")))
+
     if letto:
-        base = pd.DataFrame(letto["voci"], columns=colonne)
+        base = pd.DataFrame([_riga(v) for v in letto["voci"]], columns=colonne)
     else:
-        prec = db.leggi("""SELECT v.voce, v.dettaglio, COALESCE(v.importo_valuta, v.valore) AS imp,
-                                  COALESCE(v.valuta, 'EUR') AS val
-                           FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id
-                           WHERE i.nome=? AND v.data=(SELECT MAX(data) FROM pat_valori WHERE istituto_id=i.id)""",
-                        (nome,))
-        base = pd.DataFrame([(p["voce"], p["dettaglio"], p["imp"], p["val"]) for p in prec]
-                            or [("Liquidità", "", 0.0, "EUR")], columns=colonne)
+        base = pd.DataFrame([_riga(v) for v in voci_ultima_fotografia(nome)]
+                            or [("Liquidità", "", None, None, None, 0.0, "EUR", None)], columns=colonne)
+    st.caption("**Quote** e **Valore quota** sono facoltativi: se li compili, l'importo è ricalcolato "
+               "(quote × valore quota, quando la valuta coincide). **Riscatto**: per polizze e fondi pensione, se "
+               "inferiore all'importo nel patrimonio entra il valore di riscatto.")
+    for k in ("Quote", "Valore quota", "Importo", "Riscatto"):
+        base[k] = pd.to_numeric(base[k], errors="coerce")
     tabella = st.data_editor(base, num_rows="dynamic", hide_index=True, width="stretch",
                              key=f"pp_tab_{v}_{nome}_{len(files or [])}",
                              column_config={"Tipo": st.column_config.SelectboxColumn("Tipo", options=VOCI,
                                                                                      required=True),
-                                            "Dettaglio": st.column_config.TextColumn("Dettaglio (facoltativo)"),
+                                            "Dettaglio": st.column_config.TextColumn("Dettaglio (facoltativo)",
+                                                                                     width="large"),
+                                            "Quote": st.column_config.NumberColumn("Quote", format="localized",
+                                                                                   step=0.000001),
+                                            "Valore quota": st.column_config.NumberColumn(
+                                                "Valore quota", format="localized", step=0.000001),
+                                            "Valuta quota": st.column_config.SelectboxColumn(
+                                                "Val. quota", options=VALUTE, width="small"),
                                             "Importo": st.column_config.NumberColumn("Importo", format="localized", step=0.01),
                                             "Valuta": st.column_config.SelectboxColumn("Valuta", options=VALUTE,
-                                                                                       default="EUR", width="small")})
+                                                                                       default="EUR", width="small"),
+                                            "Riscatto": st.column_config.NumberColumn("Riscatto", format="localized",
+                                                                                      step=0.01)})
+    tabella = tabella.copy()
+    for i, r in tabella.iterrows():   # importo dalle quote, se coerente
+        q, pz = _f(r["Quote"]), _f(r["Valore quota"])
+        if q and pz and (r["Valuta quota"] or r["Valuta"] or "EUR") == (r["Valuta"] or "EUR"):
+            tabella.at[i, "Importo"] = round(q * pz, 2)
     tabella["Valuta"] = tabella["Valuta"].fillna("EUR")
     cambi_manuali, totale = {}, 0.0
     for valuta in sorted(set(tabella["Valuta"]) - {"EUR"}):
@@ -572,9 +768,11 @@ def _aggiorna() -> None:
                 f"Cambio non disponibile in questo momento: quanti {valuta} per 1 €?", min_value=0.0,
                 format="%.4f", key=f"pp_cambio_{valuta}_{v}") or None
     importi = pd.to_numeric(tabella["Importo"], errors="coerce").fillna(0)
-    for imp, valuta in zip(importi, tabella["Valuta"]):
+    riscatti = pd.to_numeric(tabella["Riscatto"], errors="coerce")
+    for imp, risc, valuta in zip(importi, riscatti, tabella["Valuta"]):
         cambio = 1.0 if valuta == "EUR" else (cambi_manuali.get(valuta) or tasso(valuta)[0])
-        totale += imp / cambio if cambio else 0
+        valore = min(imp, risc) if risc and not pd.isna(risc) else imp
+        totale += valore / cambio if cambio else 0
     msg = f"Totale in euro: **{_euro(totale)}**"
     if letto and letto["totale_banca"]:
         diff = totale - letto["totale_banca"]
@@ -582,7 +780,9 @@ def _aggiorna() -> None:
                 else f" · ⚠️ Fineco indica {_euro(letto['totale_banca'])} (differenza {_euro(diff)})")
     st.markdown(msg)
     if st.button("💾 Salva i valori", type="primary", key=f"pp_salva_{v}", disabled=not nome):
-        voci = [(r["Tipo"], r["Dettaglio"] if isinstance(r["Dettaglio"], str) else None, r["Importo"], r["Valuta"])
+        voci = [(r["Tipo"], r["Dettaglio"] if isinstance(r["Dettaglio"], str) else None, r["Importo"], r["Valuta"],
+                 {"quote": r["Quote"], "prezzo": r["Valore quota"], "valuta_prezzo": r["Valuta quota"],
+                  "riscatto": r["Riscatto"]})
                 for _, r in tabella.iterrows() if r["Tipo"] and not pd.isna(r["Importo"])]
         try:
             salva_fotografia(nome, data_val, voci, f"file {letto['istituto']}" if letto else "manuale",

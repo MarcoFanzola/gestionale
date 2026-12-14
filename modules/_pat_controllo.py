@@ -122,6 +122,9 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
             m.descrizione, m.categoria = f"{(benef or 'BONIFICO').upper()} - INVESTIMENTO", "Investimenti"
         else:
             m.descrizione = (benef or "BONIFICO").upper()
+    elif regole.categoria_rettifica(f"{tipo} {completa}", entrata=False):
+        # tassa trattenuta su dividendi, cedole, interessi: riduce la rendita (non è una spesa)
+        m.descrizione, m.categoria = f"{tipo} - {completa[:45]}".upper()[:70], "Rendite finanziarie"
     elif ("delega f24" in t or "delega i24" in t or "delega f23" in t or t.startswith("ritenuta")
           or "impost" in t or "bollo" in t or "pagamento bollettino" in t and "pa" in t.split()):
         m.descrizione = (tipo if ("f24" in t or "i24" in t) else f"{tipo} - {completa[:40]}").upper()
@@ -185,6 +188,8 @@ def leggi_conto_mediobanca(file) -> list[MovBanca]:
         elif regole.e_investimento(testo):
             nome = testo.split(" - ")[-1].strip()
             m.descrizione, m.categoria = f"SOTTOSCRIZIONE - {nome}".upper()[:70], "Investimenti"
+        elif regole.categoria_rettifica(testo, entrata=False):
+            m.descrizione, m.categoria = testo.upper()[:70], "Rendite finanziarie"
         elif "impost" in tl or "bollo" in tl or "ritenuta" in tl or "f24" in tl or "tasse" in tl:
             m.descrizione, m.categoria = testo.upper()[:70], "Tasse e imposte"
         elif "commission" in tl or "canone" in tl or "spese" in tl or "costo" in tl:
@@ -412,11 +417,12 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
     def tipi_ammessi(m: MovBanca) -> set:
         """Un investimento si abbina solo a un investimento, una tassa a una tassa, ecc."""
         fissi = {"Investimenti": {"Investimento"}, "Disinvestimenti": {"Giroconto"}, "Tasse e imposte": {"Tasse"},
-                 "Rendite finanziarie": {"Entrata"}, "Stipendio": {"Entrata"}}
+                 "Rendite finanziarie": {"Entrata", "Tasse"}, "Stipendio": {"Entrata"}}
         if m.categoria in fissi:
             return fissi[m.categoria]
         if m.importo < 0:
-            return {"Entrata", "Giroconto"}
+            # denaro ricevuto: entrata, oppure riduzione di una spesa (sconti, rimborsi del fondo sanitario)
+            return {"Entrata", "Giroconto", "Spesa corrente"}
         return {"Spesa corrente", "Tasse"}
 
     def migliore(m: MovBanca, tolleranza: float, giorni: int):

@@ -13,6 +13,7 @@ import streamlit as st
 import database as db
 from modules import _pat_banche as banche
 from modules import _pat_controllo as controllo
+from modules import _pat_fasi as fasi
 from modules import _pat_patrimonio as patrimonio
 from modules import _pat_regole as regole
 
@@ -92,12 +93,19 @@ CREATE TABLE IF NOT EXISTS pat_movimenti (
     creato        TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_pat_mov_data ON pat_movimenti(data);
+-- coppie che hai confermato NON essere doppioni
+CREATE TABLE IF NOT EXISTS pat_non_doppioni (
+    id_a  INTEGER NOT NULL,
+    id_b  INTEGER NOT NULL,
+    PRIMARY KEY (id_a, id_b)
+);
 """
 
 
 def init_db(conn):
     conn.executescript(SCHEMA)
     patrimonio.init_db(conn)
+    fasi.init_db(conn)
     # categorie iniziali (anche quelle aggiunte dopo la prima installazione)
     esistenti = {r[0] for r in conn.execute("SELECT nome FROM pat_categorie")}
     conn.executemany("INSERT INTO pat_categorie (nome, tipo, icona, ordine) VALUES (?,?,?,?)",
@@ -105,6 +113,36 @@ def init_db(conn):
     if not conn.execute("SELECT COUNT(*) FROM pat_metodi").fetchone()[0]:
         conn.executemany("INSERT INTO pat_metodi (nome, tipo, attivo, ordine) VALUES (?,?,?,?)",
                          [(n, t, a, k) for k, (n, t, a) in enumerate(METODI_INIZIALI)])
+    colonne = {r[1] for r in conn.execute("PRAGMA table_info(pat_movimenti)")}
+    if "confermato" not in colonne:
+        # controlli che hai già verificato per questo movimento (es. "inv", "disinv"): non vengono più proposti
+        conn.execute("ALTER TABLE pat_movimenti ADD COLUMN confermato TEXT")
+
+
+def _migrazioni() -> None:
+    """Modifiche una tantum ai dati già registrati (con copia di sicurezza prima)."""
+    fatto = db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='pat_rettifiche_v1'")
+    if fatto is not None:
+        return
+    righe = db.leggi("""SELECT m.id, m.descrizione, m.importo, c.nome AS categoria, c.tipo
+                        FROM pat_movimenti m JOIN pat_categorie c ON c.id = m.categoria_id""")
+    cid = _ids("pat_categorie")
+    modifiche = []
+    for r in righe:
+        if r["tipo"] == "Entrata" and r["categoria"] != "Rendite finanziarie" and r["importo"] > 0:
+            nuova = regole.categoria_rettifica(r["descrizione"], entrata=True)
+        elif r["tipo"] == "Tasse" and r["importo"] > 0:
+            nuova = regole.categoria_rettifica(r["descrizione"], entrata=False)
+        else:
+            nuova = None
+        if nuova and nuova in cid:
+            modifiche.append((cid[nuova], -abs(r["importo"]), r["id"]))
+    if modifiche:
+        db.backup(f"prima_rettifiche_{datetime.now():%Y%m%d_%H%M}.db")
+        with db.connessione() as conn:
+            conn.executemany("UPDATE pat_movimenti SET categoria_id=?, importo=? WHERE id=?", modifiche)
+    db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('pat_rettifiche_v1', ?)",
+              (f"{len(modifiche)} movimenti convertiti il {date.today():%d/%m/%Y}",))
 
 
 # ==========================================================================
@@ -172,7 +210,7 @@ def suggerisci_categoria(descrizione: str) -> str | None:
 
 def movimenti_df() -> pd.DataFrame:
     df = db.leggi_df("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria, c.tipo,
-                               me.nome AS metodo, m.note, m.origine
+                               me.nome AS metodo, m.note, m.origine, m.confermato
                         FROM pat_movimenti m
                         LEFT JOIN pat_categorie c ON c.id=m.categoria_id
                         LEFT JOIN pat_metodi me ON me.id=m.metodo_id
@@ -182,6 +220,27 @@ def movimenti_df() -> pd.DataFrame:
     df["mese"] = df["data"].dt.month
     df["tipo"] = df["tipo"].fillna("Spesa corrente")
     return df
+
+
+def _mappa_tipi() -> dict:
+    return {c["nome"]: c["tipo"] for c in _categorie(False)}
+
+
+def segno_categoria(nome: str, tipi: dict | None = None) -> int:
+    """+1 se un importo positivo è un'uscita (spesa, tassa, investimento), -1 se è denaro che arriva
+    (entrata, disinvestimento). Le rettifiche hanno importo negativo nella loro categoria."""
+    tipi = tipi if tipi is not None else _mappa_tipi()
+    return -1 if tipi.get(nome) == "Entrata" or nome == "Disinvestimenti" else 1
+
+
+def importo_firmato(importo: float, verso: str | None, categoria: str, tipi: dict | None = None) -> float:
+    """Importo da registrare: `importo` è la cifra (positiva) dell'estratto, `verso` dice se il denaro è
+    uscito o entrato. Un'entrata in una categoria di spesa (es. sconto sul canone) diventa negativa, così
+    riduce la spesa; un'uscita in una categoria di entrata (es. ritenuta su un dividendo) riduce l'entrata."""
+    if not verso:
+        return round(float(importo), 2)
+    netto = abs(float(importo)) * (1 if verso == "uscita" else -1)
+    return round(netto * segno_categoria(categoria, tipi), 2)
 
 
 def _ids(tabella: str) -> dict:
@@ -213,7 +272,9 @@ def possibili_doppioni(nuovi: pd.DataFrame) -> list[str | None]:
     usati, risultato = set(), []
     for r in nuovi.itertuples():
         giorno = pd.to_datetime(r.data)
-        chiave = (round(float(r.importo or 0) * 100), tipi.get(getattr(r, "categoria", None), "Spesa corrente"))
+        cat = getattr(r, "categoria", None)
+        importo = importo_firmato(r.importo or 0, getattr(r, "verso", None), cat, tipi)
+        chiave = (round(importo * 100), tipi.get(cat, "Spesa corrente"))
         candidati = [(abs((d - giorno).days), i, t) for d, i, t in indice.get(chiave, [])
                      if i not in usati and abs((d - giorno).days) <= GIORNI_DOPPIONE]
         if not candidati:
@@ -238,10 +299,7 @@ def _kpi(df: pd.DataFrame) -> None:
     media = anno[anno["mese"] <= mesi_completi]["importo"].sum() / mesi_completi
     media_prec = prec["importo"].sum() / 12 if len(prec) else None
     entrate = df[(df["tipo"] == "Entrata") & (df["anno"] == oggi.year)]["importo"].sum()
-    pat, quando = patrimonio.patrimonio_totale()
-    c = st.columns(5 if pat else 4)
-    if pat:
-        c[4].metric("🏦 Patrimonio", _euro0(pat), help=f"Ultimo aggiornamento: {quando:%d/%m/%Y}")
+    c = st.columns(4)
     c[0].metric(f"🧾 Spese di {MESI[oggi.month - 1].lower()}", _euro0(mese["importo"].sum()),
                 help="Spese correnti + tasse del mese in corso")
     c[1].metric(f"📅 Spese {oggi.year}", _euro0(anno["importo"].sum()),
@@ -340,6 +398,67 @@ def sezione_nuovo() -> None:
 
 
 # ==========================================================================
+# Sezione: spese mensili
+# ==========================================================================
+FILTRI_MESE = {"Tutti": None, "🧾 Spese correnti": ["Spesa corrente"], "🏛️ Tasse": ["Tasse"],
+               "📈 Investimenti": ["Investimento"], "💰 Entrate": ["Entrata"], "🔁 Giroconti": ["Giroconto"]}
+
+
+def sezione_mese(df: pd.DataFrame) -> None:
+    if df.empty:
+        st.info("Nessun movimento.")
+        return
+    oggi = date.today()
+    periodi = sorted({(int(a), int(m)) for a, m in zip(df["anno"], df["mese"]) if not pd.isna(a)}, reverse=True)
+    if (oggi.year, oggi.month) not in periodi:
+        periodi.insert(0, (oggi.year, oggi.month))
+    etichette = [f"{MESI[m - 1]} {a}" for a, m in periodi]
+    c1, _ = st.columns([1, 3])
+    scelta = c1.selectbox("Mese", etichette, index=0, key="psm_mese")
+    anno, mese = periodi[etichette.index(scelta)]
+    d = df[(df["anno"] == anno) & (df["mese"] == mese)]
+    tot = {t: d[d["tipo"] == t]["importo"].sum() for t in TIPI}
+    uscite = tot["Spesa corrente"] + tot["Tasse"] + tot["Investimento"]
+    c = st.columns(4)
+    c[0].metric("🧾 Spese correnti", _euro(tot["Spesa corrente"]))
+    c[1].metric("🏛️ Tasse e addebiti", _euro(tot["Tasse"]), help="F24, bolli, imposte")
+    c[2].metric("📈 Investimenti", _euro(tot["Investimento"]))
+    c[3].metric("Σ Totale uscite", _euro(uscite), help="Spese correnti + tasse + investimenti")
+    extra = []
+    if tot["Entrata"]:
+        extra.append(f"💰 entrate **{_euro(tot['Entrata'])}**")
+        extra.append(f"🐷 risparmio **{_euro(tot['Entrata'] - tot['Spesa corrente'] - tot['Tasse'])}**")
+    rett = d[(d["importo"] < 0) & (d["tipo"] != "Entrata")]
+    if len(rett):
+        extra.append(f"↩️ già al netto di {len(rett)} rettifiche (sconti, rimborsi FASI…) per "
+                     f"**{_euro(-rett['importo'].sum())}**")
+    if extra:
+        st.markdown(" · ".join(extra))
+
+    filtro = st.segmented_control("Mostra", list(FILTRI_MESE), default="Tutti", key=f"psm_filtro",
+                                  label_visibility="collapsed") or "Tutti"
+    vista = d if FILTRI_MESE[filtro] is None else d[d["tipo"].isin(FILTRI_MESE[filtro])]
+    vista = vista.sort_values(["data", "id"], ascending=False)
+    st.markdown(f"**{len(vista)}** movimenti" + ("" if filtro == "Tutti" else
+                                                 f" · totale **{_euro(vista['importo'].sum())}**"))
+    tabella = vista[["data", "descrizione", "importo", "categoria", "metodo", "note"]].copy()
+    tabella["note"] = tabella["note"].fillna("")
+    st.dataframe(tabella, hide_index=True, width="stretch", height=min(38 + 35 * len(tabella), 640),
+                 column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY", width="small"),
+                                "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                                "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
+                                "categoria": "Categoria", "metodo": "Metodo", "note": "Note"})
+    if filtro in ("Tutti", "🧾 Spese correnti") and tot["Spesa corrente"]:
+        per_cat = d[d["tipo"] == "Spesa corrente"].groupby("categoria")["importo"].sum().sort_values(ascending=False)
+        with st.expander("Spese correnti del mese per categoria"):
+            st.dataframe(pd.DataFrame({"Categoria": per_cat.index, "Totale": per_cat.map(_euro).values,
+                                       "Quota": (per_cat / per_cat.sum()).map(
+                                           lambda x: f"{x:.1%}".replace(".", ",")).values}),
+                         hide_index=True, width="stretch")
+    st.caption("Per correggere un movimento usa la sezione 📋 Movimenti.")
+
+
+# ==========================================================================
 # Sezione: elenco movimenti (filtri + modifica)
 # ==========================================================================
 def doppioni_esistenti() -> pd.DataFrame:
@@ -364,88 +483,102 @@ def doppioni_esistenti() -> pd.DataFrame:
         ORDER BY a.data DESC""")
 
 
+DOPO = "— Decido dopo"
+
+
 def _sezione_doppioni() -> None:
     coppie = doppioni_esistenti()
+    if not coppie.empty:
+        confermate = {(r["id_a"], r["id_b"]) for r in db.leggi("SELECT id_a, id_b FROM pat_non_doppioni")}
+        coppie = coppie[[(a, b) not in confermate for a, b in zip(coppie["id_a"], coppie["id_b"])]]
     if coppie.empty:
         return
+    ELIMINA, OK = "🗑️ Elimina il secondo", "✅ Non è un doppione"
     with st.expander(f"⚠️ Possibili doppioni ({len(coppie)})", expanded=True):
         st.caption("Coppie con lo stesso importo e data entro 3 giorni, registrate in momenti diversi (es. una dal "
-                   "tuo storico e una da un estratto). Spunta quelle in cui il **secondo** movimento è un doppione "
-                   "da eliminare.")
+                   "tuo storico e una da un estratto). Per ognuna scegli cosa fare: **elimina il secondo** se è un "
+                   "doppione, oppure **non è un doppione** se sono due spese vere (la coppia non verrà più proposta).")
         vista = pd.DataFrame({
-            "elimina": False,
+            "azione": DOPO,
             "importo": coppie["importo"],
             "primo": coppie.apply(lambda r: f"{pd.to_datetime(r['data_a']):%d/%m/%Y} {r['desc_a']} "
                                             f"({r['metodo_a'] or '-'}, {r['origine_a']})", axis=1),
-            "secondo (da eliminare)": coppie.apply(lambda r: f"{pd.to_datetime(r['data_b']):%d/%m/%Y} {r['desc_b']} "
-                                                             f"({r['metodo_b'] or '-'}, {r['origine_b']})", axis=1),
-            "id_b": coppie["id_b"]})
+            "secondo": coppie.apply(lambda r: f"{pd.to_datetime(r['data_b']):%d/%m/%Y} {r['desc_b']} "
+                                              f"({r['metodo_b'] or '-'}, {r['origine_b']})", axis=1),
+            "id_a": coppie["id_a"], "id_b": coppie["id_b"]})
         ed = st.data_editor(vista, hide_index=True, width="stretch", key="pv_doppi",
-                            disabled=["importo", "primo", "secondo (da eliminare)"],
-                            column_config={"elimina": st.column_config.CheckboxColumn("🗑️", width="small"),
-                                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
-                                           "id_b": None})
-        scelti = ed[ed["elimina"]]["id_b"].tolist()
-        if st.button(f"🗑️ Elimina {len(scelti)} doppioni", disabled=not scelti):
-            db.backup(f"prima_doppioni_{datetime.now():%Y%m%d_%H%M}.db")
+                            disabled=["importo", "primo", "secondo"],
+                            column_config={"azione": st.column_config.SelectboxColumn(
+                                               "Azione", options=[DOPO, ELIMINA, OK], required=True, width="medium"),
+                                           "importo": st.column_config.NumberColumn("Importo €", format="localized",
+                                                                                    step=0.01),
+                                           "id_a": None, "id_b": None})
+        da_eliminare = ed[ed["azione"] == ELIMINA]["id_b"].tolist()
+        da_confermare = ed[ed["azione"] == OK][["id_a", "id_b"]].values.tolist()
+        n = len(da_eliminare) + len(da_confermare)
+        if st.button(f"Applica ({len(da_eliminare)} da eliminare, {len(da_confermare)} confermate)", disabled=not n,
+                     type="primary"):
+            if da_eliminare:
+                db.backup(f"prima_doppioni_{datetime.now():%Y%m%d_%H%M}.db")
             with db.connessione() as conn:
-                conn.executemany("DELETE FROM pat_movimenti WHERE id=?", [(int(i),) for i in set(scelti)])
-            _flash(f"Eliminati {len(set(scelti))} doppioni.", "🗑️")
+                conn.executemany("DELETE FROM pat_movimenti WHERE id=?", [(int(i),) for i in set(da_eliminare)])
+                conn.executemany("INSERT OR IGNORE INTO pat_non_doppioni (id_a, id_b) VALUES (?,?)",
+                                 [(int(a), int(b)) for a, b in da_confermare])
+            _flash(f"Eliminati {len(set(da_eliminare))} doppioni, {len(da_confermare)} coppie confermate.", "✅")
+            st.rerun()
+
+
+def _riquadro_verifica(sospetti: pd.DataFrame, titolo: str, spiegazione: str, controllo: str,
+                       categoria: str, icona: str, chiave: str) -> None:
+    """Elenco di movimenti forse da spostare in `categoria`: per ognuno scegli se spostarlo o confermare che
+    la categoria attuale è giusta (in quel caso non viene più proposto)."""
+    sospetti = sospetti[~sospetti["confermato"].fillna("").str.contains(controllo)]
+    if sospetti.empty:
+        return
+    SPOSTA, OK = f"{icona} Sposta in {categoria}", "✅ È corretta così"
+    with st.expander(f"{titolo} ({len(sospetti)} · {_euro(sospetti['importo'].sum())})", expanded=True):
+        st.caption(spiegazione + " Se invece la categoria attuale è giusta scegli **È corretta così**: il movimento "
+                                 "non verrà più proposto.")
+        vista = sospetti[["id", "data", "descrizione", "importo", "categoria", "metodo"]].copy()
+        vista.insert(0, "azione", SPOSTA)
+        ed = st.data_editor(vista, hide_index=True, width="stretch", key=chiave,
+                            disabled=["data", "descrizione", "importo", "categoria", "metodo"],
+                            column_config={"azione": st.column_config.SelectboxColumn(
+                                               "Azione", options=[SPOSTA, OK, DOPO], required=True, width="medium"),
+                                           "id": None,
+                                           "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                                           "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                                           "importo": st.column_config.NumberColumn("Importo €", format="localized",
+                                                                                    step=0.01)})
+        sposta = ed[ed["azione"] == SPOSTA]["id"].tolist()
+        conferma = ed[ed["azione"] == OK]["id"].tolist()
+        if st.button(f"Applica ({len(sposta)} da spostare, {len(conferma)} confermati)", type="primary",
+                     disabled=not (sposta or conferma), key=f"{chiave}_ok"):
+            cid = _ids("pat_categorie")[categoria]
+            with db.connessione() as conn:
+                conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?", [(cid, int(i)) for i in sposta])
+                conn.executemany("UPDATE pat_movimenti SET confermato = trim(coalesce(confermato,'') || ' ' || ?) "
+                                 "WHERE id=?", [(controllo, int(i)) for i in conferma])
+            _flash(f"{len(sposta)} spostati in {categoria}, {len(conferma)} confermati.", icona)
             st.rerun()
 
 
 def _sezione_investimenti_come_spese(df: pd.DataFrame) -> None:
     """Spese che in realtà sono investimenti (fondi, PAC, azioni, obbligazioni…)."""
-    sospetti = df[(df["tipo"] == "Spesa corrente") & df["descrizione"].map(regole.e_investimento)]
-    if sospetti.empty:
-        return
-    with st.expander(f"📈 Investimenti registrati come spese ({len(sospetti)} · {_euro(sospetti['importo'].sum())})",
-                     expanded=True):
-        st.caption("Alimentazione di fondi, PAC, acquisto di azioni o obbligazioni non sono spese: spostali nella "
-                   "categoria **Investimenti**, così non pesano su spese correnti e risparmio.")
-        vista = sospetti[["id", "data", "descrizione", "importo", "categoria", "metodo"]].copy()
-        vista.insert(0, "sposta", True)
-        ed = st.data_editor(vista, hide_index=True, width="stretch", key="pv_inv",
-                            disabled=["data", "descrizione", "importo", "categoria", "metodo"],
-                            column_config={"sposta": st.column_config.CheckboxColumn("📈", width="small"),
-                                           "id": None,
-                                           "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01)})
-        scelti = ed[ed["sposta"]]["id"].tolist()
-        if st.button(f"📈 Sposta {len(scelti)} in Investimenti", type="primary", disabled=not scelti):
-            cid = _ids("pat_categorie")["Investimenti"]
-            with db.connessione() as conn:
-                conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?",
-                                 [(cid, int(i)) for i in scelti])
-            _flash(f"{len(scelti)} movimenti spostati in Investimenti.", "📈")
-            st.rerun()
+    _riquadro_verifica(df[(df["tipo"] == "Spesa corrente") & df["descrizione"].map(regole.e_investimento)],
+                       "📈 Investimenti registrati come spese",
+                       "Alimentazione di fondi, PAC, acquisto di azioni o obbligazioni non sono spese: spostali in "
+                       "**Investimenti**, così non pesano su spese correnti e risparmio.",
+                       "inv", "Investimenti", "📈", "pv_inv")
 
 
 def _sezione_disinvestimenti_come_entrate(df: pd.DataFrame) -> None:
     """Entrate che sono vendite o rimborsi di investimenti (capitale che rientra, non reddito)."""
-    sospetti = df[(df["tipo"] == "Entrata") & df["descrizione"].map(regole.e_disinvestimento)]
-    if sospetti.empty:
-        return
-    with st.expander(f"🔄 Vendite di investimenti registrate come entrate ({len(sospetti)} · "
-                     f"{_euro(sospetti['importo'].sum())})", expanded=True):
-        st.caption("Vendite di titoli, rimborsi di fondi o obbligazioni a scadenza sono **capitale che rientra**, "
-                   "non reddito: spostali in **Disinvestimenti**, così non gonfiano entrate e risparmio.")
-        vista = sospetti[["id", "data", "descrizione", "importo", "categoria", "metodo"]].copy()
-        vista.insert(0, "sposta", True)
-        ed = st.data_editor(vista, hide_index=True, width="stretch", key="pv_disinv",
-                            disabled=["data", "descrizione", "importo", "categoria", "metodo"],
-                            column_config={"sposta": st.column_config.CheckboxColumn("🔄", width="small"),
-                                           "id": None,
-                                           "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                           "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01)})
-        scelti = ed[ed["sposta"]]["id"].tolist()
-        if st.button(f"🔄 Sposta {len(scelti)} in Disinvestimenti", type="primary", disabled=not scelti):
-            cid = _ids("pat_categorie")["Disinvestimenti"]
-            with db.connessione() as conn:
-                conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?",
-                                 [(cid, int(i)) for i in scelti])
-            _flash(f"{len(scelti)} movimenti spostati in Disinvestimenti.", "🔄")
-            st.rerun()
+    _riquadro_verifica(df[(df["tipo"] == "Entrata") & df["descrizione"].map(regole.e_disinvestimento)],
+                       "🔄 Vendite di investimenti registrate come entrate",
+                       "Vendite di titoli, rimborsi di fondi o obbligazioni a scadenza sono **capitale che rientra**, "
+                       "non reddito: spostali in **Disinvestimenti**, così non gonfiano entrate e risparmio.",
+                       "disinv", "Disinvestimenti", "🔄", "pv_disinv")
 
 
 def sezione_movimenti(df: pd.DataFrame) -> None:
@@ -498,7 +631,9 @@ def sezione_movimenti(df: pd.DataFrame) -> None:
             "id": None,
             "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
             "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
-            "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01, min_value=0),
+            "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01,
+                                                     help="Negativo = rettifica che riduce la categoria (es. sconto "
+                                                          "sul canone, rimborso FASI, ritenuta su un dividendo)"),
             "categoria": st.column_config.SelectboxColumn("Categoria",
                                                           options=[x["nome"] for x in _categorie(False)]),
             "metodo": st.column_config.SelectboxColumn("Metodo", options=[x["nome"] for x in _metodi(False)]),
@@ -682,6 +817,23 @@ def sezione_entrate(df: pd.DataFrame) -> None:
     c[1].metric("📊 Media mensile", _euro0(d["importo"].sum() / mesi), help=f"Su {mesi} mesi")
     for i, (cat, val) in enumerate(per_cat.head(3).items()):
         c[2 + i].metric(cat, _euro0(val), f"{val / d['importo'].sum():.0%}".replace(".", ","), delta_color="off")
+
+    rend = d[d["categoria"] == "Rendite finanziarie"]
+    ritenute = rend[rend["importo"] < 0]
+    if len(ritenute):
+        lordo = rend[rend["importo"] > 0]["importo"].sum()
+        with st.expander(f"💹 Rendite finanziarie al netto delle tasse: lordo {_euro(lordo)} − ritenute "
+                         f"{_euro(-ritenute['importo'].sum())} = netto {_euro(rend['importo'].sum())}"):
+            st.caption("Le ritenute su dividendi, cedole e interessi (e le imposte sulle plusvalenze) sono sottratte "
+                       "dalle rendite invece di comparire tra le tasse. Qui sotto il dettaglio.")
+            dett = rend[["data", "descrizione", "importo"]].sort_values("data", ascending=False).copy()
+            dett["tipo"] = dett["importo"].map(lambda x: "Rendita (lorda)" if x > 0 else "Ritenuta / imposta")
+            st.dataframe(dett, hide_index=True, width="stretch",
+                         column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                                        "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                                        "importo": st.column_config.NumberColumn("Importo €", format="localized",
+                                                                                 step=0.01),
+                                        "tipo": "Tipo"})
 
     st.markdown("##### Mese per mese")
     t = d.pivot_table(index="mese", columns="categoria", values="importo", aggfunc="sum").fillna(0)
@@ -911,13 +1063,14 @@ def leggi_file_movimenti(file) -> pd.DataFrame:
         df["categoria"] = None
     df["categoria"] = df.apply(lambda r: r["categoria"] if isinstance(r["categoria"], str) and r["categoria"].strip()
                                else suggerisci_categoria(r["descrizione"]) or "Altro", axis=1)
-    # Importi negativi = rimborsi ricevuti
+    # Importi negativi = denaro ricevuto: rimborso, oppure riduzione di un costo (sconti, fondo sanitario…)
     neg = df["importo"] < 0
-    df.loc[neg, "categoria"] = "Rimborsi"
+    df["verso"] = ["entrata" if n else "uscita" for n in neg]
+    df.loc[neg, "categoria"] = [regole.categoria_rettifica(d, True) or "Rimborsi" for d in df.loc[neg, "descrizione"]]
     df["importo"] = df["importo"].abs().round(2)
     if "note" not in df.columns:
         df["note"] = None
-    return df[["data", "descrizione", "importo", "metodo", "categoria", "note"]]
+    return df[["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]]
 
 
 def importa_movimenti(df: pd.DataFrame, origine: str = "import") -> tuple[int, int]:
@@ -933,6 +1086,11 @@ def importa_movimenti(df: pd.DataFrame, origine: str = "import") -> tuple[int, i
     esistenti = Counter((r["data"], r["descrizione"], round(r["importo"], 2), r["metodo_id"])
                         for r in db.leggi("SELECT data, descrizione, importo, metodo_id FROM pat_movimenti"))
     nuovi, saltati = [], 0
+    if "verso" not in df.columns:
+        df = df.assign(verso=None)
+    tipi = _mappa_tipi()
+    df = df.assign(importo=[importo_firmato(i, v, c, tipi) for i, v, c in zip(df["importo"], df["verso"],
+                                                                               df["categoria"])])
     for r in df.itertuples():
         chiave = (r.data.isoformat(), r.descrizione, round(r.importo, 2), mid[r.metodo])
         if esistenti[chiave] > 0:
@@ -944,6 +1102,58 @@ def importa_movimenti(df: pd.DataFrame, origine: str = "import") -> tuple[int, i
     db.esegui_molti("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id, metodo_id, note, origine)
                        VALUES (?,?,?,?,?,?,?)""", nuovi)
     return len(nuovi), saltati
+
+
+def _sezione_fasi() -> None:
+    st.markdown("##### 🩺 Rimborsi FASI")
+    st.caption("Carica i **prospetti di liquidazione FASI** (PDF, anche più insieme). Il rimborso viene registrato "
+               "come riduzione della categoria **Salute e benessere** (se il bonifico del FASI è già stato importato "
+               "dall'estratto Fineco, lo converto, senza doppioni) e ogni fattura viene collegata alla spesa che "
+               "avevi registrato, con una nota che riporta il costo netto.")
+    v = st.session_state.get("pf_v", 0)
+    files = st.file_uploader("Prospetti FASI", type=["pdf"], accept_multiple_files=True, key=f"pf_file_{v}")
+    if files:
+        pratiche, errori = [], []
+        for f in files:
+            try:
+                pratiche.append(fasi.leggi_pdf(f))
+            except Exception as e:
+                errori.append(f"{f.name}: {e}")
+        for e in errori:
+            st.error(e)
+        if pratiche:
+            tabella, piano = fasi.anteprima(pratiche)
+            tot_pag, tot_rimb = tabella["Pagato"].sum(), tabella["Rimborsato"].sum()
+            st.success(f"{len(pratiche)} pratiche · {len(tabella)} fatture · pagati {_euro(tot_pag)}, rimborsati "
+                       f"{_euro(tot_rimb)} → costo netto {_euro(tot_pag - tot_rimb)}")
+            for voce in piano:
+                p = voce["pratica"]
+                if voce["rimborso"]:
+                    st.caption(f"Pratica {p['pratica']}: bonifico già presente "
+                               f"({pd.to_datetime(voce['rimborso']['data']):%d/%m/%Y}, "
+                               f"{_euro(abs(voce['rimborso']['importo']))}) → verrà convertito in riduzione di Salute.")
+                else:
+                    st.caption(f"Pratica {p['pratica']}: bonifico non ancora registrato → lo aggiungo io "
+                               f"({_euro(p['liquidato'])}, valuta {p['data_valuta']:%d/%m/%Y}).")
+            st.dataframe(tabella, hide_index=True, width="stretch",
+                         column_config={k: st.column_config.NumberColumn(k, format="localized", step=0.01)
+                                        for k in ("Pagato", "Rimborsato", "Costo netto")})
+            if st.button("🩺 Applica i rimborsi FASI", type="primary"):
+                db.backup(f"prima_fasi_{datetime.now():%Y%m%d_%H%M}.db")
+                n, collegate = fasi.applica(piano, _ids("pat_metodi").get("Conto Fineco"),
+                                            _ids("pat_categorie")[fasi.CATEGORIA])
+                _flash(f"Rimborsi FASI registrati: {n} pratiche, {collegate} fatture collegate alle spese.", "🩺")
+                st.session_state["pf_v"] = v + 1
+                st.rerun()
+    storico = fasi.storico()
+    if not storico.empty:
+        with st.expander(f"🗂️ Rimborsi FASI registrati ({storico['Pratica'].nunique()} pratiche, "
+                         f"{_euro(storico['Rimborsato'].sum())})"):
+            storico["Accredito"] = pd.to_datetime(storico["Accredito"]).dt.strftime("%d/%m/%Y")
+            storico["Data fattura"] = pd.to_datetime(storico["Data fattura"]).dt.strftime("%d/%m/%Y")
+            st.dataframe(storico, hide_index=True, width="stretch",
+                         column_config={k: st.column_config.NumberColumn(k, format="localized", step=0.01)
+                                        for k in ("Pagato", "Rimborsato", "Costo netto")})
 
 
 def _importazioni() -> None:
@@ -1051,9 +1261,10 @@ def sezione_import_export(df: pd.DataFrame) -> None:
         tutte = [c["nome"] for c in _categorie(False)]
         nuovi = st.data_editor(
             nuovi, hide_index=True, width="stretch", height=320, key=f"pie_prev_{v}",
-            disabled=["data", "metodo", "gia_presente"],
+            disabled=["data", "metodo", "gia_presente", "verso"],
             column_config={"importa": st.column_config.CheckboxColumn("⬆️", width="small"),
                            "gia_presente": st.column_config.TextColumn("⚠️ Già presente?", width="medium"),
+                           "verso": st.column_config.TextColumn("Verso", width="small"),
                            "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
                            "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
                            "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
@@ -1072,6 +1283,8 @@ def sezione_import_export(df: pd.DataFrame) -> None:
             _flash(f"Importati {n} movimenti" + (f" ({saltati} già presenti, saltati)" if saltati else "") + ".", "📥")
             st.session_state["pie_v"] = v + 1
             st.rerun()
+    st.divider()
+    _sezione_fasi()
     st.divider()
     _importazioni()
     st.divider()
@@ -1126,25 +1339,33 @@ def sezione_controllo(df: pd.DataFrame) -> None:
 
     if ris["mancanti"]:
         st.markdown("##### ➕ Negli estratti ma non nell'app")
-        st.caption("Spunta quelli da aggiungere e controlla descrizione e categoria. Gli importi negativi sono "
-                   "rimborsi/storni e vengono aggiunti come entrate.")
+        st.caption("Spunta quelli da aggiungere e controlla descrizione e categoria. Il **verso** dice se il denaro è "
+                   "uscito o entrato: un'entrata in una categoria di spesa (es. sconto sul canone → Commissioni, "
+                   "rimborso FASI → Salute) riduce quella spesa; una ritenuta su dividendi o cedole (→ Rendite "
+                   "finanziarie) riduce la rendita.")
         cats = [x["nome"] for x in _categorie(False)]
         righe = []
         for m in ris["mancanti"]:
-            cat = m.categoria or suggerisci_categoria(m.descrizione) or "Altro"
-            if m.importo < 0 and cat not in ("Rendite finanziarie", "Stipendio", "Altre entrate", "Disinvestimenti"):
+            entrata = m.importo < 0
+            cat = m.categoria or regole.categoria_rettifica(m.descrizione or m.testo, entrata) \
+                or suggerisci_categoria(m.descrizione) or "Altro"
+            if entrata and not m.categoria and cat not in ("Rendite finanziarie", "Stipendio", "Altre entrate",
+                                                           "Disinvestimenti", "Commissioni bancarie",
+                                                           "Salute e benessere"):
                 cat = "Rimborsi"
             righe.append({"aggiungi": True, "data": m.data, "descrizione": m.descrizione or m.testo[:70].upper(),
+                          "verso": "⬅️ entrata" if entrata else "➡️ uscita",
                           "importo": round(abs(m.importo), 2), "metodo": m.metodo, "categoria": cat,
                           "da_banca": m.testo[:120]})
         # niente controllo doppioni qui: l'abbinamento uno-a-uno ha già escluso i movimenti presenti
         righe = pd.DataFrame(righe)
         tab = st.data_editor(righe, hide_index=True, width="stretch", key=f"pc_tab_{v}",
-                             disabled=["data", "da_banca"],
+                             disabled=["data", "da_banca", "verso"],
                              column_config={
                                  "aggiungi": st.column_config.CheckboxColumn("➕", width="small"),
                                  "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
                                  "descrizione": st.column_config.TextColumn("Descrizione", width="medium"),
+                                 "verso": st.column_config.TextColumn("Verso", width="small"),
                                  "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
                                  "metodo": st.column_config.SelectboxColumn(
                                      "Metodo", options=[x["nome"] for x in _metodi(False)] + ["Conto Mediobanca"]),
@@ -1157,8 +1378,9 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                 for nome in set(scelti["metodo"]) - set(_ids("pat_metodi")):
                     conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?,?,50,1)",
                                  (nome, "Conto" if nome.lower().startswith("conto") else "Altro"))
-            da_importare = scelti.assign(note="Aggiunto dal controllo incrociato")[
-                ["data", "descrizione", "importo", "metodo", "categoria", "note"]]
+            da_importare = scelti.assign(note="Aggiunto dal controllo incrociato",
+                                         verso=scelti["verso"].map(lambda x: "entrata" if "entrata" in x else "uscita"))[
+                ["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]]
             n, saltati = importa_movimenti(da_importare, "controllo estratti")
             _flash(f"Aggiunti {n} movimenti.", "➕")
             st.session_state["pc_v"] = v + 1
@@ -1224,7 +1446,7 @@ def contesto_ai() -> str:
 # ==========================================================================
 # Entry point
 # ==========================================================================
-SEZIONI = ["➕ Nuovo movimento", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue", "💰 Entrate",
+SEZIONI = ["➕ Nuovo movimento", "📅 Spese mensili", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue", "💰 Entrate",
            "⚖️ Bilancio entrate-uscite", "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi",
            "📥 Importa / Esporta"]
 
@@ -1232,6 +1454,7 @@ SEZIONI = ["➕ Nuovo movimento", "📋 Movimenti", "📊 Riepilogo mensile", "�
 def render():
     with db.connessione() as conn:  # crea le tabelle anche se l'app non è stata riavviata
         init_db(conn)
+    _migrazioni()
     _mostra_flash()
     st.title("💼 Gestione Patrimoniale e Spese")
     df = movimenti_df()
@@ -1240,15 +1463,16 @@ def render():
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="pat_sezione", label_visibility="collapsed")
     st.divider()
     pagine = {
-        SEZIONI[0]: sezione_nuovo,
-        SEZIONI[1]: lambda: sezione_movimenti(df),
-        SEZIONI[2]: lambda: sezione_riepilogo(df),
-        SEZIONI[3]: lambda: sezione_annue(df),
-        SEZIONI[4]: lambda: sezione_entrate(df),
-        SEZIONI[5]: lambda: sezione_bilancio(df),
-        SEZIONI[6]: patrimonio.sezione_patrimonio,
-        SEZIONI[7]: lambda: sezione_controllo(df),
-        SEZIONI[8]: sezione_impostazioni,
-        SEZIONI[9]: lambda: sezione_import_export(df),
+        "➕ Nuovo movimento": sezione_nuovo,
+        "📅 Spese mensili": lambda: sezione_mese(df),
+        "📋 Movimenti": lambda: sezione_movimenti(df),
+        "📊 Riepilogo mensile": lambda: sezione_riepilogo(df),
+        "📈 Spese annue": lambda: sezione_annue(df),
+        "💰 Entrate": lambda: sezione_entrate(df),
+        "⚖️ Bilancio entrate-uscite": lambda: sezione_bilancio(df),
+        "🏦 Patrimonio": patrimonio.sezione_patrimonio,
+        "🔍 Controllo estratti": lambda: sezione_controllo(df),
+        "⚙️ Categorie e metodi": sezione_impostazioni,
+        "📥 Importa / Esporta": lambda: sezione_import_export(df),
     }
     pagine[sezione]()

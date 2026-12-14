@@ -90,8 +90,10 @@ def leggi_fineco_movimenti(file) -> tuple[pd.DataFrame, dict]:
     righe = []
     for _, r in entrate.iterrows():
         desc, cat = _entrata(_pulisci(r["Descrizione"]), _pulisci(r.get("Descrizione_Completa")))
+        # sconti, abbuoni, rimborsi del fondo sanitario: riducono il relativo costo invece di essere entrate
+        cat = regole.categoria_rettifica(desc, entrata=True) or cat
         righe.append({"data": pd.to_datetime(r["Data_Operazione"]).date(), "descrizione": desc.upper()[:90],
                       "importo": round(float(r["Entrate"]), 2), "metodo": "Conto Fineco", "categoria": cat,
-                      "note": ""})
+                      "note": "", "verso": "entrata"})
     info = {"banca": "Fineco", "uscite_ignorate": int((pd.to_numeric(df["Uscite"], errors="coerce").fillna(0) != 0).sum())}
-    return pd.DataFrame(righe, columns=["data", "descrizione", "importo", "metodo", "categoria", "note"]), info
+    return pd.DataFrame(righe, columns=["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]), info

@@ -67,3 +67,28 @@ def categoria_da_regole(descrizione: str):
         if any(s.search(d) for s in schemi):
             return categoria
     return None
+
+
+# --------------------------------------------------------------------------
+# Rettifiche: movimenti che non sono entrate/uscite a sé, ma riducono un'altra voce
+# --------------------------------------------------------------------------
+# entrate che riducono un costo (sconti, abbuoni, rimborsi del fondo sanitario)
+_RIDUZIONI_COSTO = [
+    (re.compile(r"SCONTO\s+CANONE|ABBUONO\s+COMM|ABBUONO\s+CANONE|RETTIFICA\s+COMMISSION"), "Commissioni bancarie"),
+    (re.compile(r"FONDO\s+ASSISTENZA\s+SANITARIA|\bFASI\b"), "Salute e benessere"),
+]
+# uscite che riducono una rendita (tasse trattenute su dividendi, cedole, interessi, plusvalenze)
+_TASSE_SU_RENDITE = re.compile(r"RITENUTA|\bRIT\.|CAPITAL\s+GAIN|PLUSVALENZ|IMPOSTA\s+SOSTITUTIVA|TASSAZIONE\s+PROVENTI")
+
+
+def categoria_rettifica(testo: str, entrata: bool) -> str | None:
+    """Categoria a cui il movimento va sottratto (importo negativo), oppure None se è un movimento normale."""
+    t = (testo or "").upper()
+    if entrata:
+        for schema, categoria in _RIDUZIONI_COSTO:
+            if schema.search(t):
+                return categoria
+        return None
+    if _TASSE_SU_RENDITE.search(t) and "BOLLO" not in t:
+        return "Rendite finanziarie"
+    return None
