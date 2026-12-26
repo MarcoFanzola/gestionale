@@ -422,7 +422,7 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
             return fissi[m.categoria]
         if m.importo < 0:
             # denaro ricevuto: entrata, oppure riduzione di una spesa (sconti, rimborsi del fondo sanitario)
-            return {"Entrata", "Giroconto", "Spesa corrente"}
+            return {"Entrata", "Giroconto", "Spesa corrente", "Tasse"}
         return {"Spesa corrente", "Tasse"}
 
     def migliore(m: MovBanca, tolleranza: float, giorni: int):

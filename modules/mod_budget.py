@@ -44,7 +44,7 @@ CATEGORIE_INIZIALI = [  # nome, tipo, icona
     ("Regali e donazioni", "Spesa corrente", "🎁"),
     ("Assicurazioni", "Spesa corrente", "🛡️"),
     ("Contanti", "Spesa corrente", "💵"),
-    ("Commissioni bancarie", "Spesa corrente", "🏦"),
+    ("Commissioni bancarie", "Tasse", "🏦"),   # addebiti bancari: con le tasse, non tra le spese correnti
     ("Altro", "Spesa corrente", "📦"),
     ("Tasse e imposte", "Tasse", "🏛️"),
     ("Investimenti", "Investimento", "📈"),
@@ -121,6 +121,8 @@ def init_db(conn):
 
 def _migrazioni() -> None:
     """Modifiche una tantum ai dati già registrati (con copia di sicurezza prima)."""
+    # v2: le commissioni bancarie sono addebiti, non spese correnti
+    db.esegui("UPDATE pat_categorie SET tipo='Tasse' WHERE nome='Commissioni bancarie' AND tipo!='Tasse'")
     fatto = db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='pat_rettifiche_v1'")
     if fatto is not None:
         return
@@ -296,20 +298,29 @@ def _kpi(df: pd.DataFrame) -> None:
     mese = anno[anno["mese"] == oggi.month]
     prec = spese[spese["anno"] == oggi.year - 1]
     mesi_completi = max(oggi.month - 1, 1)
-    media = anno[anno["mese"] <= mesi_completi]["importo"].sum() / mesi_completi
-    media_prec = prec["importo"].sum() / 12 if len(prec) else None
+    completi = anno[anno["mese"] <= mesi_completi]
+
+    def medie(x, mesi):
+        return x[x["tipo"] == "Spesa corrente"]["importo"].sum() / mesi, x["importo"].sum() / mesi
+
+    media_c, media_t = medie(completi, mesi_completi)
+    prec_c, prec_t = medie(prec, 12) if len(prec) else (None, None)
+
+    def delta(v, rif):
+        return f"{(v - rif) / rif:+.1%} vs {oggi.year - 1}".replace(".", ",") if rif else None
+
     entrate = df[(df["tipo"] == "Entrata") & (df["anno"] == oggi.year)]["importo"].sum()
-    c = st.columns(4)
+    aiuto_media = f"Media dei {mesi_completi} mesi completi del {oggi.year} (il mese in corso è escluso)"
+    c = st.columns(5)
     c[0].metric(f"🧾 Spese di {MESI[oggi.month - 1].lower()}", _euro0(mese["importo"].sum()),
-                help="Spese correnti + tasse del mese in corso")
+                help="Spese correnti + tasse e addebiti del mese in corso")
     c[1].metric(f"📅 Spese {oggi.year}", _euro0(anno["importo"].sum()),
-                help="Spese correnti + tasse dall'inizio dell'anno")
-    delta = None
-    if media_prec:
-        delta = f"{(media - media_prec) / media_prec:+.1%} vs {oggi.year - 1}".replace(".", ",")
-    c[2].metric("📊 Media mensile", _euro0(media), delta, delta_color="inverse",
-                help=f"Media dei {mesi_completi} mesi completi del {oggi.year} (il mese in corso è escluso)")
-    c[3].metric(f"💰 Entrate {oggi.year}", _euro0(entrate))
+                help="Spese correnti + tasse e addebiti dall'inizio dell'anno")
+    c[2].metric("📊 Media spese correnti", _euro0(media_c), delta(media_c, prec_c), delta_color="inverse",
+                help=aiuto_media + ". Solo spese correnti: senza tasse, F24 e addebiti bancari.")
+    c[3].metric("📊 Media + tasse/addebiti", _euro0(media_t), delta(media_t, prec_t), delta_color="inverse",
+                help=aiuto_media + ". Spese correnti + tasse (F24, bolli) + addebiti bancari.")
+    c[4].metric(f"💰 Entrate {oggi.year}", _euro0(entrate))
 
 
 # ==========================================================================
@@ -400,7 +411,7 @@ def sezione_nuovo() -> None:
 # ==========================================================================
 # Sezione: spese mensili
 # ==========================================================================
-FILTRI_MESE = {"Tutti": None, "🧾 Spese correnti": ["Spesa corrente"], "🏛️ Tasse": ["Tasse"],
+FILTRI_MESE = {"Tutti": None, "🧾 Spese correnti": ["Spesa corrente"], "🏛️ Tasse e addebiti": ["Tasse"],
                "📈 Investimenti": ["Investimento"], "💰 Entrate": ["Entrata"], "🔁 Giroconti": ["Giroconto"]}
 
 
@@ -421,7 +432,7 @@ def sezione_mese(df: pd.DataFrame) -> None:
     uscite = tot["Spesa corrente"] + tot["Tasse"] + tot["Investimento"]
     c = st.columns(4)
     c[0].metric("🧾 Spese correnti", _euro(tot["Spesa corrente"]))
-    c[1].metric("🏛️ Tasse e addebiti", _euro(tot["Tasse"]), help="F24, bolli, imposte")
+    c[1].metric("🏛️ Tasse e addebiti", _euro(tot["Tasse"]), help="F24, bolli, imposte e addebiti bancari (canoni, commissioni)")
     c[2].metric("📈 Investimenti", _euro(tot["Investimento"]))
     c[3].metric("Σ Totale uscite", _euro(uscite), help="Spese correnti + tasse + investimenti")
     extra = []
@@ -678,7 +689,7 @@ def _tabella_mesi(df: pd.DataFrame, anno: int) -> pd.DataFrame:
         if x.empty and (anno, m) > (date.today().year, date.today().month):
             continue
         tot = {t: x[x["tipo"] == t]["importo"].sum() for t in TIPI}
-        righe.append({"Mese": MESI[m - 1], "Spese correnti": tot["Spesa corrente"], "Tasse": tot["Tasse"],
+        righe.append({"Mese": MESI[m - 1], "Spese correnti": tot["Spesa corrente"], "Tasse e addebiti": tot["Tasse"],
                       "Investimenti": tot["Investimento"], "Entrate": tot["Entrata"],
                       "Risparmio": tot["Entrata"] - tot["Spesa corrente"] - tot["Tasse"]})
     t = pd.DataFrame(righe)
@@ -731,7 +742,7 @@ def sezione_riepilogo(df: pd.DataFrame) -> None:
 
 
 def spese_annue(df: pd.DataFrame) -> pd.DataFrame:
-    """Come il foglio 'SPESE ANNUE': totale spese (correnti + tasse), media mensile, variazione."""
+    """Come il foglio 'SPESE ANNUE', con due medie: solo spese correnti, e con tasse e addebiti."""
     oggi = date.today()
     d = df[df["tipo"].isin(["Spesa corrente", "Tasse"])]
     righe = []
@@ -745,13 +756,15 @@ def spese_annue(df: pd.DataFrame) -> pd.DataFrame:
                 continue
             x = x[x["mese"] <= mesi]
         righe.append({"Anno": anno, "Spese correnti": x[x["tipo"] == "Spesa corrente"]["importo"].sum(),
-                      "Tasse": x[x["tipo"] == "Tasse"]["importo"].sum(), "Totale": x["importo"].sum(),
+                      "Tasse e addebiti": x[x["tipo"] == "Tasse"]["importo"].sum(), "Totale": x["importo"].sum(),
                       "Mesi": mesi})
     t = pd.DataFrame(righe)
     if t.empty:
         return t
-    t["Media mese"] = t["Totale"] / t["Mesi"]
-    t["% su anno prec."] = t["Media mese"] / t["Media mese"].shift(-1) - 1
+    t["Media correnti"] = t["Spese correnti"] / t["Mesi"]
+    t["% correnti"] = t["Media correnti"] / t["Media correnti"].shift(-1) - 1
+    t["Media totale"] = t["Totale"] / t["Mesi"]
+    t["% totale"] = t["Media totale"] / t["Media totale"].shift(-1) - 1
     return t
 
 
@@ -762,31 +775,41 @@ def sezione_annue(df: pd.DataFrame) -> None:
         return
     oggi = date.today()
     mc = oggi.month - 1
-    st.caption("Spese correnti + tasse (investimenti, giroconti ed entrate esclusi). "
+    st.caption("Due medie mensili: **solo spese correnti**, e **con tasse e addebiti** (F24, bolli, canoni e "
+               "commissioni bancarie). Investimenti, giroconti ed entrate sono esclusi. "
                + (f"Per il {oggi.year} conto solo i {mc} mesi completi (gennaio–{MESI[mc - 1].lower()}): il mese "
-                  "in corso è escluso; la variazione confronta le medie mensili." if mc else ""))
+                  "in corso è escluso; le variazioni confrontano le medie mensili." if mc else ""))
     vista = t.copy()
     vista["Anno"] = vista.apply(lambda r: f"{int(r['Anno'])} (gen–{MESI[int(r['Mesi']) - 1][:3].lower()})"
                                 if r["Mesi"] != 12 else str(int(r["Anno"])),
                                 axis=1)
     vista = vista.drop(columns="Mesi")
-    vista["% su anno prec."] = vista["% su anno prec."].map(
-        lambda v: "" if v is None or pd.isna(v) else f"{v:+.1%}".replace(".", ","))
+    vista = vista[["Anno", "Spese correnti", "Media correnti", "% correnti", "Tasse e addebiti", "Totale",
+                   "Media totale", "% totale"]]
+    for k in ("% correnti", "% totale"):
+        vista[k] = vista[k].map(lambda v: "" if v is None or pd.isna(v) else f"{v:+.1%}".replace(".", ","))
 
     def colore(v):
         if not v:
             return ""
         return "color:#c62828" if v.startswith("+") else "color:#2e7d32"
 
-    st.dataframe(vista.style.format({"Spese correnti": _euro, "Tasse": _euro, "Totale": _euro,
-                                     "Media mese": _euro,
-                                     })
-                 .map(colore, subset=["% su anno prec."]),
-                 hide_index=True, width="stretch", height=min(40 + 35 * len(vista), 700))
-    grafico = alt.Chart(t).mark_bar(color="#7B1E3A", cornerRadiusEnd=3).encode(
-        x=alt.X("Anno:O", title=None), y=alt.Y("Media mese:Q", title="Media mensile €"),
-        tooltip=[alt.Tooltip("Anno:O"), alt.Tooltip("Totale:Q", format=",.0f"),
-                 alt.Tooltip("Media mese:Q", format=",.0f")])
+    euro = {k: _euro for k in ("Spese correnti", "Media correnti", "Tasse e addebiti", "Totale", "Media totale")}
+    st.dataframe(vista.style.format(euro).map(colore, subset=["% correnti", "% totale"])
+                 .set_properties(subset=["Media correnti", "Media totale"], **{"font-weight": "600"}),
+                 hide_index=True, width="stretch", height=min(40 + 35 * len(vista), 700),
+                 column_config={"Anno": st.column_config.TextColumn("Anno", width=120)})
+    lungo = t.melt(id_vars="Anno", value_vars=["Media correnti", "Media totale"], var_name="Media",
+                   value_name="Euro")
+    lungo["Media"] = lungo["Media"].map({"Media correnti": "Solo spese correnti",
+                                         "Media totale": "Con tasse e addebiti"})
+    grafico = alt.Chart(lungo).mark_bar(cornerRadiusEnd=3).encode(
+        x=alt.X("Anno:O", title=None),
+        xOffset=alt.XOffset("Media:N", sort=["Solo spese correnti", "Con tasse e addebiti"]),
+        y=alt.Y("Euro:Q", title="Media mensile €"),
+        color=alt.Color("Media:N", title=None, sort=["Solo spese correnti", "Con tasse e addebiti"],
+                        scale=alt.Scale(range=["#7B1E3A", "#D9A5B3"]), legend=alt.Legend(orient="top")),
+        tooltip=[alt.Tooltip("Anno:O"), alt.Tooltip("Media:N"), alt.Tooltip("Euro:Q", format=",.0f")])
     st.altair_chart(grafico.properties(height=280), width="stretch")
 
 
@@ -909,7 +932,7 @@ def _bilancio(d: pd.DataFrame, gruppo: str) -> pd.DataFrame:
         uscite = tot["Spesa corrente"] + tot["Tasse"]
         risp = tot["Entrata"] - uscite
         righe.append({gruppo: chiave, "Entrate": tot["Entrata"], "Spese correnti": tot["Spesa corrente"],
-                      "Tasse": tot["Tasse"], "Uscite": uscite, "Risparmio": risp,
+                      "Tasse e addebiti": tot["Tasse"], "Uscite": uscite, "Risparmio": risp,
                       "% risparmio": risp / tot["Entrata"] if tot["Entrata"] else None,
                       "Investito": tot["Investimento"], "Resta in liquidità": risp - tot["Investimento"]})
     return pd.DataFrame(righe)
@@ -919,7 +942,7 @@ def sezione_bilancio(df: pd.DataFrame) -> None:
     if df.empty:
         st.info("Nessun movimento.")
         return
-    st.caption("**Risparmio = entrate − (spese correnti + tasse)**. Gli investimenti non sono una spesa: il "
+    st.caption("**Risparmio = entrate − (spese correnti + tasse e addebiti)**. Gli investimenti non sono una spesa: il "
                "risparmio che non investi resta in liquidità. I giroconti tra i tuoi conti non contano.")
     c1, c2 = st.columns([1, 3])
     vista = c1.segmented_control("Vista", ["Per anno", "Per mese"], default="Per anno", key="pb_vista",
