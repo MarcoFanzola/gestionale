@@ -882,6 +882,172 @@ def sezione_patrimonio() -> None:
         st.divider()
     _aggiorna()
     _storico()
+    _importa_storico()
+
+
+# --------------------------------------------------------------------------
+# Storico dal tuo Excel "Patrimonio Totale" (una colonna per data, un blocco per banca)
+# --------------------------------------------------------------------------
+def _nome_istituto_excel(testo: str) -> str:
+    u = testo.upper()
+    for chiave, nome in (("FINECO", "Fineco"), ("MEDIOBANCA", "Mediobanca Premier"), ("K&H", "K&H"),
+                         ("GENERALI", "Generali"), ("MEDIOLANUM", "Mediolanum"), ("ALLIANZ", "Allianz"),
+                         ("WISE", "Wise")):
+        if chiave in u:
+            return nome
+    return testo.strip().title()
+
+
+def _voce_excel(etichetta: str) -> tuple[str, str] | None:
+    """(voce, valuta) della riga del tuo Excel, None se è un totale o una riga di servizio."""
+    e = etichetta.lower()
+    if e.startswith("totale") or "tasso" in e or "controvalore" in e:
+        return None
+    if "saldo" in e or "conto" in e:
+        return "Liquidità", ("HUF" if "huf" in e else "EUR")
+    if "obbligaz" in e:
+        return "Obbligazioni", "EUR"
+    if "azion" in e or "etf" in e or e.strip() == "certificati" or "dossier" in e:
+        return "Azioni ed ETF", "EUR"
+    if "fond" in e or "sicav" in e or "gestit" in e or "gestion" in e:
+        return "Fondi e Sicav", "EUR"
+    return "Altro", "EUR"
+
+
+def leggi_excel_storico(file) -> dict:
+    """Ritorna {data: {istituto: [voci]}} e i cambi usati. Il blocco 'Polizze / Previdenza' ha una riga per
+    prodotto: l'istituto si ricava dal nome del prodotto."""
+    grezzo = pd.read_excel(file, header=None, sheet_name=0)
+    riga_date = max(range(min(len(grezzo), 10)),
+                    key=lambda i: sum(isinstance(v, (datetime, pd.Timestamp)) for v in grezzo.iloc[i]))
+    colonne = {j: pd.Timestamp(v).date() for j, v in enumerate(grezzo.iloc[riga_date])
+               if isinstance(v, (datetime, pd.Timestamp))}
+    if len(colonne) < 1:
+        raise ValueError("Non trovo la riga con le date.")
+    risultato: dict = {d: {} for d in colonne.values()}
+    cambi: dict = {d: {} for d in colonne.values()}
+    blocco, polizze = None, False
+    totali_portafoglio: dict = {}
+    con_dettaglio: set = set()      # (data, banca) con il portafoglio già diviso per tipo
+
+    def numero(v):
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if pd.isna(x) else x
+
+    for i in range(riga_date + 1, len(grezzo)):
+        etichetta = grezzo.iat[i, 0]
+        if not isinstance(etichetta, str) or not etichetta.strip():
+            continue
+        etichetta = etichetta.strip()
+        valori = {d: numero(grezzo.iat[i, j]) for j, d in colonne.items()}
+        if not any(valori.values()) and not etichetta.lower().startswith("totale"):
+            # intestazione di un blocco
+            polizze = "POLIZZ" in etichetta.upper() or "PREVIDEN" in etichetta.upper()
+            blocco = None if polizze else _nome_istituto_excel(etichetta)
+            continue
+        if polizze:
+            if etichetta.lower().startswith("totale"):
+                continue
+            nota = grezzo.iat[i, max(colonne) + 1] if max(colonne) + 1 < grezzo.shape[1] else None
+            dettaglio = etichetta + (f" {nota}" if isinstance(nota, str) else "")
+            voce = ("Fondo pensione / TFR" if re.search(r"PREVID|PENSION|P-?PLAN|TAXBENEFIT|PIP", etichetta.upper())
+                    else "Polizze")
+            for d, v in valori.items():
+                if v:
+                    risultato[d].setdefault(_nome_istituto_excel(etichetta), []).append((voce, dettaglio, v, "EUR"))
+            continue
+        if blocco is None:
+            continue
+        if "tasso" in etichetta.lower():
+            for d, v in valori.items():
+                if v:
+                    cambi[d]["HUF"] = v
+            continue
+        if etichetta.lower().startswith("totale portafoglio"):
+            for d, v in valori.items():
+                if v:
+                    totali_portafoglio[(d, blocco)] = v
+            continue
+        tipo = _voce_excel(etichetta)
+        if not tipo:
+            continue
+        for d, v in valori.items():
+            if v:
+                risultato[d].setdefault(blocco, []).append((tipo[0], f"{etichetta} (dal tuo Excel)", v, tipo[1]))
+                if tipo[0] != "Liquidità":
+                    con_dettaglio.add((d, blocco))
+    # banche di cui il file dà solo il totale del portafoglio (es. Mediobanca): una voce unica
+    for (d, ist), v in totali_portafoglio.items():
+        if (d, ist) not in con_dettaglio:
+            risultato[d].setdefault(ist, []).append(("Fondi e Sicav", "Portafoglio titoli (dal tuo Excel)", v, "EUR"))
+    return {"date": risultato, "cambi": cambi}
+
+
+def _importa_storico() -> None:
+    with st.expander("📜 Importa valori passati dal tuo Excel (es. al 31/12/2025)"):
+        st.caption("Il tuo file *Patrimonio Totale* con una colonna per data e un blocco per banca (Fineco, "
+                   "Mediobanca, K&H…) più le polizze e i fondi pensione. Scegli le date da importare: diventano "
+                   "fotografie del patrimonio a quella data. Servono per i confronti (es. la liquidità a inizio "
+                   "anno) e non cambiano il patrimonio di oggi. Vengono importate solo le banche ancora presenti "
+                   "nell'ultima data del file.")
+        v = st.session_state.setdefault("pp_xs_v", 0)
+        file = st.file_uploader("Excel del patrimonio", type=["xlsx", "xls"], key=f"pp_xs_{v}")
+        if not file:
+            return
+        try:
+            letto = leggi_excel_storico(file)
+        except Exception as e:
+            st.error(f"Non riesco a leggere il file: {e}")
+            return
+        date_ = sorted(letto["date"], reverse=True)
+        attivi = set(letto["date"][date_[0]])
+        scelte = st.multiselect("Date da importare", date_, default=date_[:1],
+                                format_func=lambda d: d.strftime("%d/%m/%Y"), key=f"pp_xs_d_{v}")
+        righe = []
+        for d in scelte:
+            for ist, voci in letto["date"][d].items():
+                if ist not in attivi:
+                    continue
+                for voce in voci:
+                    valore = voce[2] / letto["cambi"][d].get(voce[3], 1) if voce[3] != "EUR" else voce[2]
+                    righe.append({"Data": d.strftime("%d/%m/%Y"), "Istituto": ist, "Voce": voce[0],
+                                  "Dettaglio": voce[1], "Valore €": round(valore, 2)})
+        if not righe:
+            return
+        tab = pd.DataFrame(righe)
+        st.dataframe(tab.style.format({"Valore €": _euro}), hide_index=True, width="stretch")
+        st.caption("Totale: " + " · ".join(f"{d} **{_euro(g['Valore €'].sum())}** (liquidità "
+                                         f"{_euro(g[g['Voce'] == 'Liquidità']['Valore €'].sum())})"
+                                         for d, g in tab.groupby("Data", sort=False)))
+        if st.button(f"⬆️ Importa {len(tab)} valori", type="primary"):
+            db.backup(f"prima_storico_patrimonio_{datetime.now():%Y%m%d_%H%M}.db")
+            for d in scelte:
+                for ist, voci in letto["date"][d].items():
+                    if ist in attivi:
+                        salva_fotografia(ist, d, voci, "Excel storico", cambi_manuali=letto["cambi"][d])
+            st.session_state["pp_xs_v"] = v + 1
+            st.success("Valori importati.")
+            st.rerun()
+
+
+def liquidita_al(giorno: date, tolleranza: int = 0) -> pd.DataFrame:
+    """Liquidità di ogni istituto nella fotografia più recente fino a `giorno` (+ tolleranza in giorni)."""
+    df = valori_df()
+    if df.empty:
+        return pd.DataFrame(columns=["istituto", "data", "liquidita"])
+    limite = pd.Timestamp(giorno) + pd.Timedelta(days=tolleranza)
+    x = df[df["data"] <= limite]
+    if x.empty:
+        return pd.DataFrame(columns=["istituto", "data", "liquidita"])
+    ultime = x.groupby("istituto")["data"].max()
+    x = x.join(ultime.rename("ultima"), on="istituto")
+    x = x[x["data"] == x["ultima"]]
+    out = x.groupby("istituto").agg(data=("data", "max"),
+                                    liquidita=("valore", lambda s: s[x.loc[s.index, "voce"] == "Liquidità"].sum()))
+    return out.reset_index()
 
 
 def contesto_ai() -> str:

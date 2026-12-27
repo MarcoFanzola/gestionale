@@ -1657,6 +1657,141 @@ def sezione_bilancio(df: pd.DataFrame) -> None:
 
 
 # ==========================================================================
+# Sezione: flussi di liquidità (da dove arriva e dove va il denaro dei conti)
+# ==========================================================================
+def flussi_anno(df: pd.DataFrame, anno: int) -> list[tuple[str, float]]:
+    """Voci che muovono la liquidità nell'anno, con segno (+ entra sui conti, − esce)."""
+    x = df[df["anno"] == anno]
+    ent = x[x["tipo"] == "Entrata"]
+    tot = lambda t: float(x[x["tipo"] == t]["importo"].sum())
+    return [("Stipendi", float(ent[ent["categoria"] == "Stipendio"]["importo"].sum())),
+            ("Rendite finanziarie", float(ent[ent["categoria"] == "Rendite finanziarie"]["importo"].sum())),
+            ("Altre entrate e rimborsi",
+             float(ent[~ent["categoria"].isin(["Stipendio", "Rendite finanziarie"])]["importo"].sum())),
+            ("Disinvestito", float(x[x["categoria"] == "Disinvestimenti"]["importo"].sum())),
+            ("Spese correnti", -tot("Spesa corrente")),
+            ("Tasse e addebiti", -tot("Tasse")),
+            ("Assicurazioni", -tot("Assicurazione")),
+            ("Investito", -tot("Investimento"))]
+
+
+def sezione_flussi(df: pd.DataFrame) -> None:
+    st.caption("Come cambia il **denaro sui conti** nell'anno: si parte dalla liquidità di inizio anno, si "
+               "aggiungono le entrate e i disinvestimenti, si tolgono spese, tasse, premi assicurativi e "
+               "investimenti. Il risultato è la liquidità che *dovresti* avere; accanto c'è quella *reale* della "
+               "sezione 🏦 Patrimonio. L'andamento dei mercati non c'entra: cambia il valore degli investimenti, "
+               "non il denaro sui conti.")
+    if df.empty:
+        st.info("Nessun movimento.")
+        return
+    anni = sorted({int(a) for a in df[df["tipo"] == "Entrata"]["anno"].dropna()}, reverse=True)
+    if not anni:
+        st.info("Servono le entrate registrate.")
+        return
+    oggi = date.today()
+    anno = st.selectbox("Anno", anni, key="pfl_anno")
+    fine = min(date(anno, 12, 31), oggi)
+    inizio_df = patrimonio.liquidita_al(date(anno, 1, 10))
+    inizio_df = inizio_df[inizio_df["data"] >= pd.Timestamp(anno - 1, 12, 1)]
+    fine_df = patrimonio.liquidita_al(fine)
+    fine_df = fine_df[fine_df["data"] > pd.Timestamp(anno, 1, 10)]
+    if inizio_df.empty:
+        st.warning(f"Manca la liquidità al 31/12/{anno - 1}: caricala in 🏦 Patrimonio → *📜 Importa valori "
+                   "passati dal tuo Excel* (o inseriscila a mano con data 31/12).")
+        return
+    voci = flussi_anno(df, anno)
+    liq_inizio = float(inizio_df["liquidita"].sum())
+    liq_calcolata = liq_inizio + sum(v for _, v in voci)
+    # banche con un conto (liquidità diversa da zero all'inizio o alla fine)
+    banche = sorted(set(inizio_df[inizio_df["liquidita"].abs() > 0.5]["istituto"])
+                    | set(fine_df[fine_df["liquidita"].abs() > 0.5]["istituto"]))
+    mancanti = [b for b in banche if b not in set(fine_df["istituto"])]
+    # la liquidità reale è confrontabile solo se ogni banca ha una fotografia nell'anno
+    liq_reale = None if mancanti else float(fine_df[fine_df["istituto"].isin(banche)]["liquidita"].sum())
+
+    def delta(v: float) -> str:
+        return ("-" if v < 0 else "+") + _euro0(abs(v))
+
+    c = st.columns(4)
+    c[0].metric(f"💧 Liquidità al 31/12/{anno - 1}", _euro0(liq_inizio))
+    c[1].metric("🧮 Liquidità calcolata", _euro0(liq_calcolata), delta(liq_calcolata - liq_inizio),
+                delta_color="normal", help=f"Liquidità iniziale + entrate − uscite fino al {fine:%d/%m/%Y}")
+    if liq_reale is not None:
+        c[2].metric("🏦 Liquidità reale", _euro0(liq_reale), delta(liq_reale - liq_inizio), delta_color="normal",
+                    help="Somma della liquidità nell'ultima fotografia di ogni banca (sezione 🏦 Patrimonio)")
+        diff = liq_reale - liq_calcolata
+        c[3].metric("❔ Differenza non spiegata", _euro0(diff), delta_color="off",
+                    help="Reale − calcolata. Se è grande, mancano movimenti o la fotografia non è aggiornata.")
+    else:
+        c[2].metric("🏦 Liquidità reale", "—",
+                    help="Manca una fotografia di quest'anno per: " + ", ".join(mancanti))
+        c[3].caption("Per confrontare la liquidità calcolata con quella reale aggiorna in 🏦 Patrimonio: "
+                     + ", ".join(f"**{b}**" for b in mancanti) + ".")
+
+    # grafico a cascata
+    righe, cumul = [], liq_inizio
+    righe.append({"voce": f"Liquidità 31/12/{anno - 1}", "da": 0, "a": liq_inizio, "tipo": "saldo",
+                  "importo": liq_inizio})
+    for nome, v in voci:
+        if abs(v) < 0.5:
+            continue
+        righe.append({"voce": nome, "da": cumul, "a": cumul + v, "tipo": "entra" if v > 0 else "esce", "importo": v})
+        cumul += v
+    righe.append({"voce": "Liquidità calcolata", "da": 0, "a": cumul, "tipo": "saldo", "importo": cumul})
+    if liq_reale is not None:
+        righe.append({"voce": "Liquidità reale", "da": 0, "a": liq_reale, "tipo": "reale", "importo": liq_reale})
+    g = pd.DataFrame(righe)
+    ordine = list(g["voce"])
+    barre = alt.Chart(g).mark_bar(size=38).encode(
+        x=alt.X("voce:N", sort=ordine, title=None,
+                axis=alt.Axis(labelAngle=-30, labelLimit=170, labelOverlap=False, labelFontSize=12)),
+        y=alt.Y("da:Q", title="€"), y2="a:Q",
+        color=alt.Color("tipo:N", legend=None, scale=alt.Scale(domain=["saldo", "entra", "esce", "reale"],
+                                                              range=["#4f7cac", "#2e7d32", "#7B1E3A", "#c9a227"])),
+        tooltip=[alt.Tooltip("voce:N", title="Voce"), alt.Tooltip("importo:Q", title="€", format=",.0f")])
+    testo = alt.Chart(g).mark_text(dy=-8, fontSize=11).encode(
+        x=alt.X("voce:N", sort=ordine), y=alt.Y("max_y:Q"),
+        text=alt.Text("importo:Q", format=",.0f")).transform_calculate(max_y="max(datum.da, datum.a)")
+    st.altair_chart((barre + testo).properties(height=380), width="stretch")
+    st.caption("Blu: liquidità di partenza e quella calcolata · verde: denaro entrato · bordeaux: denaro uscito · "
+               "oro: liquidità reale dalle fotografie del patrimonio.")
+
+    tab = pd.DataFrame([{"Voce": n, "Importo": v} for n, v in voci])
+    tab.loc[len(tab)] = {"Voce": "Variazione della liquidità", "Importo": sum(v for _, v in voci)}
+    st.dataframe(tab.style.format({"Importo": _euro})
+                 .map(lambda v: "color:#c62828" if isinstance(v, float) and v < 0 else "", subset=["Importo"])
+                 .apply(lambda r: ["font-weight:700" if r.iloc[0].startswith("Variazione") else "" for _ in r], axis=1),
+                 hide_index=True, width="content")
+
+    st.markdown("##### 🏦 Liquidità per banca")
+    per_banca = []
+    for b in banche:
+        i = inizio_df[inizio_df["istituto"] == b]
+        f = fine_df[fine_df["istituto"] == b]
+        per_banca.append({"Banca": b,
+                          f"Al 31/12/{anno - 1}": _euro(i["liquidita"].iloc[0]) if len(i) else "—",
+                          "Ultima fotografia": f"{f['data'].iloc[0]:%d/%m/%Y}" if len(f) else "—",
+                          "Liquidità reale": _euro(f["liquidita"].iloc[0]) if len(f) else "—",
+                          "Variazione": _euro(f["liquidita"].iloc[0] - i["liquidita"].iloc[0])
+                          if len(i) and len(f) else "—"})
+    st.dataframe(pd.DataFrame(per_banca), hide_index=True, width="content")
+    avvisi = []
+    for b in banche:
+        f = fine_df[fine_df["istituto"] == b]
+        if f.empty:
+            avvisi.append(f"**{b}**: nessuna fotografia nel {anno}")
+        elif len(f) and (pd.Timestamp(fine) - f["data"].iloc[0]).days > 20:
+            avvisi.append(f"**{b}**: ultima fotografia del {f['data'].iloc[0]:%d/%m/%Y}")
+        elif len(f) and f["liquidita"].iloc[0] == 0 and b in set(inizio_df["istituto"]):
+            avvisi.append(f"**{b}**: nell'ultima fotografia manca il saldo del conto")
+    if avvisi:
+        st.warning("Per un confronto preciso aggiorna in 🏦 Patrimonio: " + "; ".join(avvisi) + ".")
+    st.caption("La differenza non spiegata può dipendere da: movimenti non ancora registrati o caricati, "
+               "fotografie del patrimonio fatte in giorni diversi da quelli dei movimenti, conti non presenti nel "
+               "patrimonio (es. Wise, contanti), cambi delle valute estere (fiorini).")
+
+
+# ==========================================================================
 # Sezione: categorie e metodi di pagamento
 # ==========================================================================
 def sezione_impostazioni() -> None:
@@ -2316,7 +2451,7 @@ def contesto_ai() -> str:
 # ==========================================================================
 SEZIONI = ["➕ Nuovo movimento", "📅 Spese mensili", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue",
            "🗓️ Spese dell'anno mese per mese", "💎 Investimenti e assicurazioni", "💰 Entrate",
-           "⚖️ Bilancio entrate-uscite", "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi",
+           "⚖️ Bilancio entrate-uscite", "🔄 Flussi di liquidità", "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi",
            "📥 Importa / Esporta"]
 
 
@@ -2342,6 +2477,7 @@ def render():
         "💎 Investimenti e assicurazioni": lambda: sezione_inv_ass(dfa),
         "💰 Entrate": lambda: sezione_entrate(dfa),
         "⚖️ Bilancio entrate-uscite": lambda: sezione_bilancio(dfa),
+        "🔄 Flussi di liquidità": lambda: sezione_flussi(dfa),
         "🏦 Patrimonio": patrimonio.sezione_patrimonio,
         "🔍 Controllo estratti": lambda: sezione_controllo(df),
         "⚙️ Categorie e metodi": sezione_impostazioni,
