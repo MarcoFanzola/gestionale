@@ -178,6 +178,28 @@ def _migrazione_assicurazioni() -> None:
               (f"{len(modifiche)} movimenti ricategorizzati il {date.today():%d/%m/%Y}",))
 
 
+def _migrazione_fondo_anima() -> None:
+    anima = patrimonio.ISTITUTO_ANIMA
+    righe = db.leggi("""SELECT v.id, v.istituto_id, v.data FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id
+                        WHERE i.nome='Mediobanca Premier' AND v.voce='Fondo pensione / TFR'""")
+    with db.connessione() as conn:
+        conn.execute("UPDATE pat_contributi SET istituto=? WHERE istituto='Mediobanca Premier'", (anima,))
+        conn.execute("UPDATE pat_valori SET dettaglio='Fondo pensione Arti & Mestieri' "
+                     "WHERE dettaglio LIKE 'Mediobanca Premier Fondo Pensione%'")
+        if not righe:
+            return
+        conn.execute("INSERT OR IGNORE INTO pat_istituti (nome) VALUES (?)", (anima,))
+        aid = conn.execute("SELECT id FROM pat_istituti WHERE nome=?", (anima,)).fetchone()[0]
+        for r in righe:
+            # se il fondo ha già una fotografia propria in quella data, tengo quella
+            gia = conn.execute("SELECT 1 FROM pat_valori WHERE istituto_id=? AND data=? AND voce='Fondo pensione / TFR'",
+                               (aid, r["data"])).fetchone()
+            if gia:
+                conn.execute("DELETE FROM pat_valori WHERE id=?", (r["id"],))
+            else:
+                conn.execute("UPDATE pat_valori SET istituto_id=? WHERE id=?", (aid, r["id"]))
+
+
 def _migrazioni() -> None:
     """Modifiche una tantum ai dati già registrati (con copia di sicurezza prima)."""
     # v2: le commissioni bancarie sono addebiti, non spese correnti
@@ -195,6 +217,8 @@ def _migrazioni() -> None:
                 conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?", da_spostare)
         db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('pat_disinv_v1', ?)",
                   (f"{len(da_spostare)} movimenti spostati il {date.today():%d/%m/%Y}",))
+    # v6: il fondo pensione aderito tramite Mediobanca è il fondo Arti & Mestieri di Anima: istituto a sé
+    _migrazione_fondo_anima()
     # v4: i rimborsi FASI già applicati diventano rimborsi collegati alle spese
     db.esegui("""INSERT OR IGNORE INTO pat_rimborsi (rimborso_id, spesa_id, importo, origine)
                  SELECT rimborso_id, spesa_id, SUM(liquidato), 'FASI' FROM pat_fasi

@@ -920,6 +920,9 @@ def sezione_patrimonio() -> None:
 # --------------------------------------------------------------------------
 def _nome_istituto_excel(testo: str) -> str:
     u = testo.upper()
+    # il fondo pensione aderito tramite Mediobanca è il fondo Arti & Mestieri di Anima
+    if "ANIMA" in u or "MESTIERI" in u or ("MEDIOBANCA" in u and "PENSION" in u):
+        return ISTITUTO_ANIMA
     for chiave, nome in (("FINECO", "Fineco"), ("MEDIOBANCA", "Mediobanca Premier"), ("K&H", "K&H"),
                          ("GENERALI", "Generali"), ("MEDIOLANUM", "Mediolanum"), ("ALLIANZ", "Allianz"),
                          ("WISE", "Wise")):
@@ -983,6 +986,8 @@ def leggi_excel_storico(file) -> dict:
                 continue
             nota = grezzo.iat[i, max(colonne) + 1] if max(colonne) + 1 < grezzo.shape[1] else None
             dettaglio = etichetta + (f" {nota}" if isinstance(nota, str) else "")
+            if _nome_istituto_excel(etichetta) == ISTITUTO_ANIMA:
+                dettaglio = "Fondo pensione Arti & Mestieri"
             voce = ("Fondo pensione / TFR" if re.search(r"PREVID|PENSION|P-?PLAN|TAXBENEFIT|PIP", etichetta.upper())
                     else "Polizze")
             for d, v in valori.items():
