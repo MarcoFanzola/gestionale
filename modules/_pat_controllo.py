@@ -79,7 +79,8 @@ def leggi_carta_fineco(file) -> list[MovBanca]:
 
 
 def leggi_conto_fineco(file) -> list[MovBanca]:
-    """Uscite del conto Fineco (le entrate si importano dalla sezione Importa)."""
+    """Tutti i movimenti del conto Fineco: uscite, entrate e (nell'export con «Trading» e «Carta di credito»)
+    anche le spese della carta e le compravendite di titoli."""
     file.seek(0)
     grezzo = pd.read_excel(file, header=None)
     riga = grezzo.index[grezzo[0].astype(str).str.strip() == "Data_Operazione"][0]
@@ -90,8 +91,7 @@ def leggi_conto_fineco(file) -> list[MovBanca]:
     uscite = pd.to_numeric(df["Uscite"], errors="coerce").fillna(0)
     entrate = pd.to_numeric(df["Entrate"], errors="coerce").fillna(0)
     # gli accrediti sulla carta (storni dei negozi) servono ad annullare il relativo addebito
-    storni_carta = (entrate > 0) & df["Descrizione"].astype(str).str.upper().str.startswith("MULTIFUNZIONE")
-    df = df[(uscite != 0) | storni_carta]
+    df = df[(uscite != 0) | (entrate > 0)]
     out = []
     for _, r in df.iterrows():
         tipo = re.sub(r"\s+", " ", str(r["Descrizione"])).strip()
@@ -101,9 +101,22 @@ def leggi_conto_fineco(file) -> list[MovBanca]:
         m = MovBanca(data=pd.to_datetime(r["Data_Operazione"]).date(), testo=f"{tipo} · {completa}",
                      importo=importo, fonte="Conto Fineco", metodo="Bonifico",
                      metodi_match=("Bonifico", "Conto Fineco"))
-        _classifica_conto(m, tipo, completa)
+        if importo < 0 and not tipo.upper().startswith("MULTIFUNZIONE"):
+            _classifica_entrata_conto(m, tipo, completa)
+        else:
+            _classifica_conto(m, tipo, completa)
         out.append(m)
     return _unisci_titoli(out)
+
+
+def _classifica_entrata_conto(m: MovBanca, tipo: str, completa: str) -> None:
+    """Entrate del conto Fineco: stesse regole dell'importazione (stipendio, rendite, rimborsi, giroconti…)."""
+    desc, cat = banche._entrata(tipo, completa)
+    m.descrizione = desc.upper()[:90]
+    m.categoria = regole.categoria_rettifica(desc, entrata=True) or cat
+    m.metodo, m.metodi_match = "Conto Fineco", ("Conto Fineco", "Bonifico", "Dossier titoli Fineco")
+    if m.descrizione.startswith("VENDITA TITOLI - "):
+        m.extra["titolo"] = m.descrizione[len("VENDITA TITOLI - "):]
 
 
 def _unisci_titoli(movimenti: list[MovBanca]) -> list[MovBanca]:
@@ -442,10 +455,14 @@ def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
 
 def _annulla_storni(movimenti: list[MovBanca]) -> None:
     """Un addebito e il suo storno (stesso importo, segno opposto, stessa fonte, entro 40 giorni) si annullano."""
-    negativi = [m for m in movimenti if m.importo < 0 and not m.escluso]
+    # nel conto Fineco solo gli storni della carta: un abbuono o uno sconto sul canone non annulla la commissione,
+    # sono due movimenti distinti (la commissione e la sua riduzione)
+    negativi = [m for m in movimenti if m.importo < 0 and not m.escluso
+                and (m.fonte != "Conto Fineco" or m.extra.get("carta"))]
     for n in negativi:
         for p in movimenti:
             if (p.importo > 0 and not p.escluso and p.fonte == n.fonte and abs(p.importo + n.importo) < 0.01
+                    and p.extra.get("carta") == n.extra.get("carta")
                     and abs((p.data - n.data).days) <= 40):
                 p.escluso = n.escluso = "Addebito e storno dello stesso importo: si annullano"
                 break

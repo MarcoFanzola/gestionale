@@ -1981,7 +1981,7 @@ PROMEMORIA = [
     ("🏦 Fineco (conto, carta e titoli)", "report **estratto conto** dal 1° gennaio a oggi (movements_….xlsx): "
      "quando crei il report **flagga «Trading» e «Carta di credito»**, così contiene anche le spese della carta, "
      "gli acquisti e le vendite di titoli e i piani di accumulo",
-     "📥 Importa / Esporta (entrate e vendite di titoli) e poi 🔍 Controllo estratti (spese e investimenti)", "mese",
+     "🔍 Controllo estratti (basta questo: entrate, spese, carta e titoli)", "mese",
      ("Conto Fineco", "Carta Fineco")),
     ("🏦 Conto Mediobanca Premier", "lista movimenti (.csv)", "🔍 Controllo estratti", "mese",
      ("Conto Mediobanca",)),
@@ -2038,10 +2038,9 @@ def sezione_import_export(df: pd.DataFrame) -> None:
     st.divider()
     st.markdown("##### 📥 Importa movimenti da Excel")
     st.caption("Puoi caricare:\n"
-               "- l'**export dei movimenti del conto Fineco** (.xlsx, così come lo scarichi dal sito): vengono "
-               "importate le **entrate** con la categoria già proposta (stipendio, dividendi e cedole, rimborsi, "
-               "giroconti dai tuoi altri conti, vendite di titoli come disinvestimenti); le spese, la carta e gli "
-               "acquisti di titoli si aggiungono poi da 🔍 Controllo estratti con lo stesso file;\n"
+               "- l'**export dei movimenti del conto Fineco** (.xlsx): vengono importate solo le **entrate**. Di "
+               "solito non serve: caricando lo stesso file in 🔍 **Controllo estratti** entrano in una volta sola "
+               "entrate, spese, carta di credito e titoli;\n"
                "- i **movimenti del dossier titoli Fineco** (*Lista_Titoli.xlsx*), solo per i periodi non coperti "
                "dall'export del conto: acquisti di titoli, ETF e fondi "
                "(anche i piani di accumulo) diventano **Investimenti**, vendite e rimborsi **Disinvestimenti**; il "
@@ -2144,9 +2143,9 @@ def _riga_app(r) -> str:
 
 
 def sezione_controllo(df: pd.DataFrame) -> None:
-    st.caption("Carica gli estratti scaricati dalla banca: **carta Fineco** (estratti mensili e movimenti del "
-               "mese, .xlsx), **conto Fineco** (movimenti, .xlsx: l'export completo contiene anche la carta di credito e gli acquisti di "
-               "titoli e fondi, quindi l'estratto della carta non serve più), **conto Mediobanca** (lista movimenti, .csv), **K&H** "
+    st.caption("Carica gli estratti scaricati dalla banca: **Fineco** (report estratto conto .xlsx creato "
+               "flaggando «Trading» e «Carta di credito»: contiene entrate, uscite, spese della carta e compravendite "
+               "di titoli), **conto Mediobanca** (lista movimenti, .csv), **K&H** "
                "(számlatörténet .xls di ogni conto: euro, fiorini, conti titoli — i fiorini sono convertiti al cambio "
                "BCE del giorno), **Wise** (transaction-history .csv). "
                "Puoi caricarne tanti insieme. L'app li confronta con i movimenti già registrati (stesso importo, "
