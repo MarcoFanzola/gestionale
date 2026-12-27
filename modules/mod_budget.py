@@ -598,6 +598,7 @@ def sezione_mese(df: pd.DataFrame) -> None:
         scelta_id = int(vista.iloc[evento.selection.rows[0]]["id"])
         _dettaglio_rimborsi(scelta_id)
     _collega_rimborso(scelta_id)
+    _collega_multiplo()
     if filtro in ("Tutti", "🧾 Spese correnti") and tot["Spesa corrente"]:
         per_cat = d[d["tipo"] == "Spesa corrente"].groupby("categoria")["importo"].sum().sort_values(ascending=False)
         with st.expander("Spese correnti del mese per categoria"):
@@ -690,10 +691,12 @@ def _collega_rimborso(spesa_preselezionata: int | None) -> None:
                                                        AND m.importo > 0)
                                                       OR (c.tipo IN ('Spesa corrente','Tasse','Assicurazione')
                                                           AND m.importo < 0))
-                               ORDER BY m.data DESC""", (spesa["data"][:10],))
+                               ORDER BY m.data DESC""",
+                            ((pd.to_datetime(spesa["data"]) - pd.Timedelta(days=120)).date().isoformat(),))
             cand = [x for x in cand if x["libero"] > 0.009]
             if not cand:
-                st.info("Nessun rimborso libero registrato dopo la spesa. Se non è ancora nell'app scegli "
+                st.info("Nessun rimborso libero registrato (da 4 mesi prima della spesa in poi). Se non è ancora "
+                        "nell'app scegli "
                         "**Registralo ora** (quando caricherai l'estratto conto verrà riconosciuto).")
                 return
             etich_r = {f"{pd.to_datetime(x['data']):%d/%m/%Y} · {x['descrizione']} · disponibili {_euro(x['libero'])}": x
@@ -729,6 +732,104 @@ def _collega_rimborso(spesa_preselezionata: int | None) -> None:
                                  (cur.lastrowid, spesa["id"], round(imp, 2)))
                 _flash(f"Rimborso registrato e collegato: costo residuo {_euro(residuo - imp)}", "🔗")
                 st.rerun()
+
+
+def _rimborsi_liberi() -> list[dict]:
+    """Entrate di tipo rimborso (e riduzioni di spesa) con una parte non ancora collegata."""
+    da = (date.today() - pd.Timedelta(days=500)).isoformat()
+    righe = db.leggi("""SELECT m.id, m.data, m.descrizione, m.importo, c.tipo,
+                               ABS(m.importo) - COALESCE((SELECT SUM(l.importo) FROM pat_rimborsi l
+                                                          WHERE l.rimborso_id=m.id), 0) AS libero
+                        FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
+                        WHERE m.data >= ? AND ((c.tipo='Entrata' AND c.nome IN ('Rimborsi','Altre entrate')
+                                                AND m.importo > 0)
+                                               OR (c.tipo IN ('Spesa corrente','Tasse','Assicurazione')
+                                                   AND m.importo < 0))
+                        ORDER BY m.data DESC""", (da,))
+    return [x for x in righe if x["libero"] > 0.009]
+
+
+def _collega_multiplo() -> None:
+    with st.expander("🔗 Un rimborso per più spese"):
+        st.caption("Per esempio un bonifico che copre più spese (prelievi, quote di viaggio…): scegli il rimborso, "
+                   "spunta le spese che copre e conferma una volta sola. Ogni spesa si riduce della parte indicata.")
+        v = st.session_state.get("psm_mv", 0)
+        modo = st.segmented_control("Rimborso", ["Già registrato", "Registralo ora"], default="Già registrato",
+                                    key=f"psm_mm_{v}", label_visibility="collapsed") or "Già registrato"
+        if modo == "Già registrato":
+            liberi = _rimborsi_liberi()
+            if not liberi:
+                st.info("Nessun rimborso libero registrato: scegli **Registralo ora**.")
+                return
+            etich = {f"{pd.to_datetime(x['data']):%d/%m/%Y} · {x['descrizione']} · disponibili {_euro(x['libero'])}": x
+                     for x in liberi}
+            k = st.selectbox("Rimborso ricevuto", list(etich), index=None, placeholder="Scegli il rimborso…",
+                             key=f"psm_mr_{v}")
+            if not k:
+                return
+            rimb, disponibile, nuovo = etich[k], etich[k]["libero"], None
+            giorno_rif = pd.to_datetime(rimb["data"]).date()
+        else:
+            c1, c2, c3 = st.columns([1, 2, 1])
+            data_r = c1.date_input("Data", value=date.today(), format="DD/MM/YYYY", key=f"psm_md_{v}")
+            desc_r = c2.text_input("Descrizione", placeholder="es. BONIFICO DAI GENITORI - CONTANTI", key=f"psm_mde_{v}")
+            disponibile = c3.number_input("Importo €", min_value=0.0, step=1.0, format="%.2f", key=f"psm_mi_{v}")
+            metodo = st.selectbox("Arrivato su", [m["nome"] for m in _metodi()], key=f"psm_mme_{v}")
+            if not (desc_r.strip() and disponibile > 0):
+                return
+            rimb, nuovo, giorno_rif = None, (data_r, desc_r.strip().upper(), disponibile, metodo), data_r
+        cerca = st.text_input("Cerca tra le spese", placeholder="es. RAZZONI", key=f"psm_mc_{v}")
+        da = (giorno_rif - pd.Timedelta(days=365)).isoformat()
+        a = (giorno_rif + pd.Timedelta(days=120)).isoformat()
+        spese = db.leggi_df("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria,
+                                      m.importo - COALESCE((SELECT SUM(l.importo) FROM pat_rimborsi l
+                                                            WHERE l.spesa_id=m.id), 0) AS residuo
+                               FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
+                               WHERE c.tipo IN ('Spesa corrente','Tasse','Assicurazione') AND m.importo > 0
+                                 AND m.data BETWEEN ? AND ? ORDER BY m.data DESC""", (da, a))
+        if cerca.strip():
+            spese = spese[spese["descrizione"].str.contains(cerca.strip().upper(), regex=False, na=False)]
+        spese = spese[spese["residuo"] > 0.009].head(200)
+        if spese.empty:
+            st.info("Nessuna spesa trovata.")
+            return
+        tab = pd.DataFrame({"collega": False, "Data": pd.to_datetime(spese["data"]).dt.strftime("%d/%m/%Y").values,
+                            "Spesa": spese["descrizione"].values, "Categoria": spese["categoria"].values,
+                            "Residuo €": spese["residuo"].round(2).values,
+                            "Da collegare €": spese["residuo"].round(2).values})
+        ed = st.data_editor(tab, hide_index=True, width="stretch", key=f"psm_me_{v}_{cerca}_{len(spese)}",
+                            disabled=["Data", "Spesa", "Categoria", "Residuo €"],
+                            column_config={"collega": st.column_config.CheckboxColumn("Collega", width="small"),
+                                           "Spesa": st.column_config.TextColumn("Spesa", width="large"),
+                                           "Residuo €": st.column_config.NumberColumn(format="localized", step=0.01),
+                                           "Da collegare €": st.column_config.NumberColumn(
+                                               format="localized", step=0.01, min_value=0.0)})
+        scelte = ed[ed["collega"]]
+        totale = float(scelte["Da collegare €"].sum())
+        resta = disponibile - totale
+        st.markdown(f"Selezionate **{len(scelte)}** spese per **{_euro(totale)}** su {_euro(disponibile)} del rimborso"
+                    + (f" · ⚠️ supera il rimborso di {_euro(-resta)}" if resta < -0.009 else
+                       f" · resta libero {_euro(resta)}" if resta > 0.009 else " · ✅ rimborso interamente collegato"))
+        if st.button("🔗 Collega alle spese selezionate", type="primary", key=f"psm_mok_{v}",
+                     disabled=scelte.empty or resta < -0.009):
+            ids = spese["id"].values
+            with db.connessione() as conn:
+                if nuovo:
+                    data_r, desc_r, imp_r, metodo = nuovo
+                    cur = conn.execute("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id,
+                                          metodo_id, note) VALUES (?,?,?,?,?,?)""",
+                                       (data_r.isoformat(), desc_r, round(imp_r, 2), _ids("pat_categorie")["Rimborsi"],
+                                        _ids("pat_metodi").get(metodo), "Rimborso di più spese"))
+                    rid = cur.lastrowid
+                else:
+                    rid = rimb["id"]
+                for i, r in scelte.iterrows():
+                    conn.execute("""INSERT INTO pat_rimborsi (rimborso_id, spesa_id, importo) VALUES (?,?,?)
+                                    ON CONFLICT (rimborso_id, spesa_id) DO UPDATE SET importo = excluded.importo""",
+                                 (rid, int(ids[i]), round(float(r["Da collegare €"]), 2)))
+            _flash(f"Rimborso collegato a {len(scelte)} spese ({_euro(totale)})", "🔗")
+            st.session_state["psm_mv"] = v + 1
+            st.rerun()
 
 
 # ==========================================================================
