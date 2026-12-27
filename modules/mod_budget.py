@@ -599,6 +599,7 @@ def sezione_mese(df: pd.DataFrame) -> None:
         _dettaglio_rimborsi(scelta_id)
     _collega_rimborso(scelta_id)
     _collega_multiplo()
+    _elenco_collegamenti()
     if filtro in ("Tutti", "🧾 Spese correnti") and tot["Spesa corrente"]:
         per_cat = d[d["tipo"] == "Spesa corrente"].groupby("categoria")["importo"].sum().sort_values(ascending=False)
         with st.expander("Spese correnti del mese per categoria"):
@@ -747,6 +748,30 @@ def _rimborsi_liberi() -> list[dict]:
                                                    AND m.importo < 0))
                         ORDER BY m.data DESC""", (da,))
     return [x for x in righe if x["libero"] > 0.009]
+
+
+def _elenco_collegamenti() -> None:
+    """Traccia di tutti i rimborsi collegati: quale rimborso, a quali spese, per quanto."""
+    t = db.leggi_df("""SELECT r.id AS rid, r.data AS data_r, r.descrizione AS rimborso, r.importo AS importo_r,
+                              s.id AS sid, s.data AS data_s, s.descrizione AS spesa, s.importo AS importo_s, l.importo AS collegato,
+                              l.origine
+                       FROM pat_rimborsi l JOIN pat_movimenti r ON r.id=l.rimborso_id
+                       JOIN pat_movimenti s ON s.id=l.spesa_id ORDER BY r.data DESC, s.data""")
+    if t.empty:
+        return
+    with st.expander(f"📒 Rimborsi collegati ({t['rid'].nunique()} rimborsi, {len(t)} spese)"):
+        st.caption("Ogni rimborso con le spese che riduce. Un rimborso interamente collegato non compare più tra "
+                   "quelli da scegliere: lo trovi qui. Per scollegarlo seleziona la spesa nella tabella del suo mese.")
+        vista = pd.DataFrame({
+            "Rimborso": [f"{pd.to_datetime(d):%d/%m/%Y} {x} ({_euro(abs(i))})"
+                         for d, x, i in zip(t["data_r"], t["rimborso"], t["importo_r"])],
+            "Spesa": [f"{pd.to_datetime(d):%d/%m/%Y} {x}" for d, x in zip(t["data_s"], t["spesa"])],
+            "Spesa €": t["importo_s"], "Rimborsato €": t["collegato"],
+            "Residuo spesa €": t["importo_s"] - t.groupby("sid")["collegato"].transform("sum"),
+            "Origine": t["origine"].map(lambda o: "FASI" if o == "FASI" else "manuale")})
+        st.dataframe(vista, hide_index=True, width="stretch",
+                     column_config={k: st.column_config.NumberColumn(k, format="localized", step=0.01)
+                                    for k in ("Spesa €", "Rimborsato €", "Residuo spesa €")})
 
 
 def _collega_multiplo() -> None:
