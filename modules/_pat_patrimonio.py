@@ -1048,12 +1048,16 @@ def _importa_storico() -> None:
                     originali.append((d, ist, voce))
         if not righe:
             return
-        st.caption("Puoi correggere qui il **tipo** (es. un saldo che il file chiama «Certificati» ma è liquidità) "
+        st.caption("Puoi correggere qui l'**istituto**, il **tipo** (es. un saldo che il file chiama «Certificati» ma è liquidità) "
                    "e il **valore** (es. il riscatto di una polizza al posto dei premi versati) prima di importare.")
         tab = st.data_editor(pd.DataFrame(righe), hide_index=True, width="stretch", key=f"pp_xs_tab_{v}",
-                             disabled=["Data", "Istituto", "Dettaglio"],
+                             disabled=["Data", "Dettaglio"],
                              column_config={"Voce": st.column_config.SelectboxColumn("Tipo", options=VOCI,
                                                                                      required=True),
+                                            "Istituto": st.column_config.SelectboxColumn(
+                                                "Istituto", required=True,
+                                                options=sorted({i["nome"] for i in istituti()} |
+                                                               {r["Istituto"] for r in righe})),
                                             "Valore €": st.column_config.NumberColumn("Valore €", format="localized",
                                                                                       step=0.01)})
         st.caption("Totale: " + " · ".join(f"{d} **{_euro(g['Valore €'].sum())}** (liquidità "
@@ -1068,7 +1072,7 @@ def _importa_storico() -> None:
                     voce = (voce[0], dett, float(r["Valore €"] or 0), "EUR")
                 if r["Voce"] != orig["Voce"]:
                     voce = (r["Voce"],) + tuple(voce[1:])
-                per_foto.setdefault((d, ist), []).append(voce)
+                per_foto.setdefault((d, r["Istituto"] or ist), []).append(voce)
             for (d, ist), voci in per_foto.items():
                 salva_fotografia(ist, d, voci, "Excel storico", cambi_manuali=letto["cambi"][d])
             st.session_state["pp_xs_v"] = v + 1
@@ -1080,16 +1084,17 @@ def liquidita_al(giorno: date, tolleranza: int = 0) -> pd.DataFrame:
     """Liquidità di ogni istituto nella fotografia più recente fino a `giorno` (+ tolleranza in giorni)."""
     df = valori_df()
     if df.empty:
-        return pd.DataFrame(columns=["istituto", "data", "liquidita"])
+        return pd.DataFrame(columns=["istituto", "data", "liquidita", "investito"])
     limite = pd.Timestamp(giorno) + pd.Timedelta(days=tolleranza)
     x = df[df["data"] <= limite]
     if x.empty:
-        return pd.DataFrame(columns=["istituto", "data", "liquidita"])
+        return pd.DataFrame(columns=["istituto", "data", "liquidita", "investito"])
     ultime = x.groupby("istituto")["data"].max()
     x = x.join(ultime.rename("ultima"), on="istituto")
     x = x[x["data"] == x["ultima"]]
     out = x.groupby("istituto").agg(data=("data", "max"),
-                                    liquidita=("valore", lambda s: s[x.loc[s.index, "voce"] == "Liquidità"].sum()))
+                                    liquidita=("valore", lambda s: s[x.loc[s.index, "voce"] == "Liquidità"].sum()),
+                                    investito=("valore", lambda s: s[x.loc[s.index, "voce"] != "Liquidità"].sum()))
     return out.reset_index()
 
 

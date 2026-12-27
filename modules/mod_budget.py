@@ -111,6 +111,17 @@ CREATE TABLE IF NOT EXISTS pat_rimborsi (
     creato       TEXT DEFAULT (datetime('now','localtime')),
     UNIQUE (rimborso_id, spesa_id)
 );
+-- versamenti che non passano dai tuoi conti (TFR, contributi dell'azienda e tuoi trattenuti in busta paga):
+-- servono solo a calcolare il rendimento reale dei fondi pensione
+CREATE TABLE IF NOT EXISTS pat_contributi (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    istituto  TEXT NOT NULL,
+    data      TEXT NOT NULL,
+    importo   REAL NOT NULL,
+    dettaglio TEXT,
+    creato    TEXT DEFAULT (datetime('now','localtime')),
+    UNIQUE (istituto, data, importo, dettaglio)
+);
 -- coppie che hai confermato NON essere doppioni
 CREATE TABLE IF NOT EXISTS pat_non_doppioni (
     id_a  INTEGER NOT NULL,
@@ -1790,6 +1801,156 @@ def sezione_flussi(df: pd.DataFrame) -> None:
                "fotografie del patrimonio fatte in giorni diversi da quelli dei movimenti, conti non presenti nel "
                "patrimonio (es. Wise, contanti), cambi delle valute estere (fiorini).")
 
+    st.divider()
+    _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, liq_calcolata)
+
+
+def istituto_versamento(r) -> str:
+    """Istituto in cui finisce un versamento: per le polizze conta la compagnia, non la banca che paga."""
+    d = str(r["descrizione"] or "").upper()
+    if r["categoria"] == "Polizze vita e previdenza":
+        if "GENERALI" in d:
+            return "Generali"
+        if "ANIMA" in d or "ARTI" in d and "MESTIERI" in d:
+            return patrimonio.ISTITUTO_ANIMA
+    return istituto_di(r["metodo"], r["descrizione"])
+
+
+def _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, liq_calcolata) -> None:
+    """2 · rendimento degli investimenti per istituto; 3 · sintesi: da dove viene la crescita del patrimonio."""
+    st.markdown("#### 📈 Gli investimenti: quanto hanno reso")
+    st.caption("Per ogni banca o compagnia: **valore a inizio anno + versamenti netti = valore senza rendimento**; "
+               "la differenza con il **valore di oggi** è il **rendimento di mercato** (plusvalenze anche non "
+               "realizzate, proventi reinvestiti nei fondi, rivalutazione delle polizze). Versamenti netti = "
+               "investito − disinvestito + premi di polizze vita e previdenza. Cedole e dividendi incassati sul "
+               "conto sono a parte: sono già tra le entrate.")
+    x = df[(df["anno"] == anno)].copy()
+    if x.empty:
+        return
+    x["ist"] = [istituto_versamento(r) for _, r in x.iterrows()]
+    confrontabili = sorted(set(inizio_df["istituto"]) & set(fine_df["istituto"]))
+    righe = []
+    for b in confrontabili:
+        i = inizio_df[inizio_df["istituto"] == b].iloc[0]
+        f = fine_df[fine_df["istituto"] == b].iloc[0]
+        m = x[(x["ist"] == b) & (x["data"] <= f["data"])]
+        investito = float(m[m["tipo"] == "Investimento"]["importo"].sum())
+        disinvestito = float(m[m["categoria"] == "Disinvestimenti"]["importo"].sum())
+        premi = float(m[m["categoria"] == "Polizze vita e previdenza"]["importo"].sum())
+        rendite = float(m[m["categoria"] == "Rendite finanziarie"]["importo"].sum())
+        contributi = float(db.leggi("SELECT COALESCE(SUM(importo), 0) AS t FROM pat_contributi WHERE istituto=? "
+                                    "AND data > ? AND data <= ?", (b, f"{i['data']:%Y-%m-%d}",
+                                                                   f"{f['data']:%Y-%m-%d}"))[0]["t"])
+        versamenti = investito - disinvestito + premi + contributi
+        if abs(i["investito"]) < 1 and abs(f["investito"]) < 1 and abs(versamenti) < 1:
+            continue        # solo conto corrente (es. Wise): niente investimenti
+        rendimento = float(f["investito"]) - float(i["investito"]) - versamenti
+        base = float(i["investito"]) + versamenti / 2
+        righe.append({"Banca / compagnia": b, "Valore 31/12": float(i["investito"]), "Versamenti netti": versamenti,
+                      "Valore oggi": float(f["investito"]), "Al": f"{f['data']:%d/%m/%Y}",
+                      "Rendimento di mercato": rendimento,
+                      "% mercato": rendimento / base if base > 0 else None,
+                      "Cedole e dividendi": rendite, "contributi": contributi})
+    if not righe:
+        st.info("Servono le fotografie del patrimonio a inizio anno e di quest'anno.")
+        return
+    t = pd.DataFrame(righe)
+    tot = {"Banca / compagnia": "TOTALE", "Al": ""}
+    for k in ("Valore 31/12", "Versamenti netti", "Valore oggi", "Rendimento di mercato", "Cedole e dividendi",
+              "contributi"):
+        tot[k] = t[k].sum()
+    base_tot = tot["Valore 31/12"] + tot["Versamenti netti"] / 2
+    tot["% mercato"] = tot["Rendimento di mercato"] / base_tot if base_tot > 0 else None
+    t.loc[len(t)] = tot
+
+    c = st.columns(4)
+    c[0].metric(f"💼 Investimenti al 31/12/{anno - 1}", _euro0(tot["Valore 31/12"]))
+    c[1].metric("➕ Versamenti netti", _euro0(tot["Versamenti netti"]))
+    c[2].metric("📊 Valore oggi", _euro0(tot["Valore oggi"]))
+    c[3].metric("🌱 Rendimento di mercato", _euro0(tot["Rendimento di mercato"]),
+                (f"{tot['% mercato']:+.1%}".replace(".", ",") if tot["% mercato"] is not None else None),
+                help="Valore oggi − valore a inizio anno − versamenti netti. La percentuale è calcolata sul "
+                     "capitale medio investito (valore iniziale + metà dei versamenti).")
+    vista = t.drop(columns="contributi").copy()
+    vista["% mercato"] = vista["% mercato"].map(lambda v: "" if v is None or pd.isna(v) else
+                                                f"{v:+.1%}".replace(".", ","))
+    nomi = {"Banca / compagnia": "Istituto", "Valore 31/12": f"31/12/{anno - 1}", "Versamenti netti": "Versamenti",
+            "Valore oggi": "Oggi", "Rendimento di mercato": "Rendimento", "% mercato": "%",
+            "Cedole e dividendi": "Cedole/div."}
+    vista = vista.rename(columns=nomi)
+    col_euro = [nomi[k] for k in ("Valore 31/12", "Versamenti netti", "Valore oggi", "Rendimento di mercato",
+                                  "Cedole e dividendi")]
+    st.dataframe(vista.style.format({k: _euro0 for k in col_euro})
+                 .map(lambda v: "color:#c62828" if isinstance(v, float) and v < 0 else "",
+                      subset=["Rendimento"])
+                 .apply(lambda r: ["font-weight:700" if r.iloc[0] == "TOTALE" else "" for _ in r], axis=1),
+                 hide_index=True, width="stretch")
+    st.caption("I versamenti comprendono anche TFR e contributi in busta paga registrati in 📥 Importa / Esporta → "
+               "Contributi al fondo pensione" + (f" ({_euro0(tot['contributi'])} quest'anno)" if tot["contributi"] else
+               ": per ora nessuno, quindi per i fondi pensione il rendimento è sovrastimato") +
+               ". Le polizze contano al valore di riscatto. I fiorini sono convertiti al cambio della fotografia.")
+
+    # ---- 3 · sintesi
+    st.divider()
+    st.markdown("#### 🧭 In sintesi: perché il patrimonio è cambiato")
+    ini_tot = float(inizio_df[inizio_df["istituto"].isin(confrontabili)][["liquidita", "investito"]].sum().sum())
+    fin_tot = float(fine_df[fine_df["istituto"].isin(confrontabili)][["liquidita", "investito"]].sum().sum())
+    d = dict(voci)
+    entrate_lavoro = d["Stipendi"] + d["Altre entrate e rimborsi"]
+    protezione = float(x[(x["tipo"] == "Assicurazione") & (x["categoria"] != "Polizze vita e previdenza")]["importo"].sum())
+    componenti = [("Stipendi e entrate", entrate_lavoro), ("Cedole e dividendi", d["Rendite finanziarie"]),
+                  ("Spese correnti", d["Spese correnti"]), ("Tasse e addebiti", d["Tasse e addebiti"]),
+                  ("Assicurazioni", -protezione),
+                  ("TFR in busta paga", float(tot["contributi"])),
+                  ("Mercati", float(tot["Rendimento di mercato"]))]
+    spiegato = sum(v for _, v in componenti)
+    altro = (fin_tot - ini_tot) - spiegato
+    componenti.append(("Non spiegato", altro))
+    risparmio = (entrate_lavoro + d["Rendite finanziarie"] + d["Spese correnti"] + d["Tasse e addebiti"] - protezione
+                 + float(tot["contributi"]))
+
+    c = st.columns(4)
+    c[0].metric(f"🏛️ Patrimonio al 31/12/{anno - 1}", _euro0(ini_tot))
+    c[1].metric("🏛️ Patrimonio oggi", _euro0(fin_tot), ("-" if fin_tot < ini_tot else "+") + _euro0(abs(fin_tot - ini_tot)))
+    c[2].metric("🐷 Dal risparmio", _euro0(risparmio),
+                help="Entrate (comprese cedole e dividendi) − spese correnti − tasse − assicurazioni di protezione "
+                     "+ TFR e contributi versati in busta paga al fondo pensione")
+    c[3].metric("🌱 Dai mercati", _euro0(tot["Rendimento di mercato"]))
+    if abs(fin_tot - ini_tot) > 1:
+        quota = risparmio / (fin_tot - ini_tot)
+        st.markdown(f"Il patrimonio è cambiato di **{_euro0(fin_tot - ini_tot)}**: "
+                    f"**{_euro0(risparmio)}** dal tuo risparmio e **{_euro0(tot['Rendimento di mercato'])}** "
+                    f"dall'andamento dei mercati" + (f" (resto non spiegato: {_euro0(altro)})" if abs(altro) > 500 else "")
+                    + ".")
+    righe, cumul = [{"voce": f"31/12/{anno - 1}", "da": 0, "a": ini_tot, "tipo": "saldo",
+                     "importo": ini_tot}], ini_tot
+    for nome, v in componenti:
+        if abs(v) < 0.5:
+            continue
+        righe.append({"voce": nome, "da": cumul, "a": cumul + v, "tipo": "entra" if v > 0 else "esce", "importo": v})
+        cumul += v
+    righe.append({"voce": "Oggi", "da": 0, "a": fin_tot, "tipo": "saldo", "importo": fin_tot})
+    g = pd.DataFrame(righe)
+    ordine = list(g["voce"])
+    livelli = list(g.loc[g["tipo"] != "saldo", "da"]) + list(g["a"])
+    minimo = max(0.0, min(livelli) - 0.25 * (max(livelli) - min(livelli) + 1))
+    g["da"] = g["da"].where(g["tipo"] != "saldo", minimo)
+    barre = alt.Chart(g).mark_bar(size=38).encode(
+        x=alt.X("voce:N", sort=ordine, title=None,
+                axis=alt.Axis(labelAngle=0, labelLimit=120, labelOverlap=False, labelFontSize=12)),
+        y=alt.Y("da:Q", title="€", scale=alt.Scale(domainMin=minimo, zero=False)), y2="a:Q",
+        color=alt.Color("tipo:N", legend=None, scale=alt.Scale(domain=["saldo", "entra", "esce"],
+                                                              range=["#4f7cac", "#2e7d32", "#7B1E3A"])),
+        tooltip=[alt.Tooltip("voce:N", title="Voce"), alt.Tooltip("importo:Q", title="€", format=",.0f")])
+    testo = alt.Chart(g).mark_text(dy=-8, fontSize=11).encode(
+        x=alt.X("voce:N", sort=ordine), y=alt.Y("max_y:Q"),
+        text=alt.Text("importo:Q", format=",.0f")).transform_calculate(max_y="max(datum.da, datum.a)")
+    st.altair_chart((barre + testo).properties(height=380), width="stretch")
+    st.caption("Il patrimonio comprende conti, investimenti, polizze e fondi pensione delle banche e compagnie "
+               "presenti sia a inizio anno sia oggi. Investire o disinvestire non cambia il patrimonio (sposta "
+               "soldi dal conto agli investimenti); lo cambiano il risparmio e i mercati. «Non spiegato» "
+               "raccoglie movimenti mancanti, fotografie in date diverse e versamenti non registrati (es. TFR).")
+
 
 # ==========================================================================
 # Sezione: categorie e metodi di pagamento
@@ -2012,6 +2173,65 @@ def _sezione_collegamenti_file() -> None:
         st.rerun()
 
 
+def leggi_contributi_anima(file) -> pd.DataFrame:
+    """Foglio «Fondi Pensione» dell'export Anima (export-transactions.xlsx): contributi TFR, azienda e iscritto."""
+    file.seek(0)
+    x = pd.ExcelFile(file)
+    foglio = next((f for f in x.sheet_names if "pension" in f.lower()), None)
+    if not foglio:
+        raise ValueError("Nel file non c'è il foglio «Fondi Pensione».")
+    d = pd.read_excel(x, sheet_name=foglio)
+    d.columns = [str(c).strip() for c in d.columns]
+    d = d[d["Causale"].astype(str).str.lower().str.startswith("contribut")].copy()
+    d["data"] = pd.to_datetime(d["Data"], dayfirst=True, errors="coerce").dt.date
+    num = lambda c: pd.to_numeric(d.get(c, 0), errors="coerce").fillna(0)
+    d["tfr"], d["azienda"], d["iscritto"] = num("Contributo TFR"), num("Contributo azienda"), num("Contributo iscritto")
+    d["importo"] = (d["tfr"] + d["azienda"] + d["iscritto"]).round(2)
+    d["dettaglio"] = [f"{r.get('Comparto', '')} · TFR {r.tfr:.2f} · azienda {r.azienda:.2f} · iscritto {r.iscritto:.2f}"
+                      for _, r in d.iterrows()]
+    return d[d["data"].notna() & (d["importo"] != 0)][["data", "importo", "dettaglio"]].reset_index(drop=True)
+
+
+def _sezione_contributi() -> None:
+    st.markdown("##### 🏢 Contributi al fondo pensione (TFR e azienda)")
+    st.caption("Export dei movimenti dal sito **Anima** (*export-transactions.xlsx*): dal foglio «Fondi Pensione» "
+               "prendo i contributi versati in busta paga (TFR, azienda, tuoi). Non passano dai tuoi conti, quindi "
+               "non sono spese né movimenti: servono solo a calcolare il **rendimento reale** del fondo in 🔄 Flussi e "
+               "rendimenti. Il foglio dei fondi comuni non serve: quelle sottoscrizioni arrivano già dal conto.")
+    v = st.session_state.setdefault("pcon_v", 0)
+    file = st.file_uploader("Export Anima", type=["xlsx"], key=f"pcon_file_{v}")
+    if file:
+        try:
+            nuovi = leggi_contributi_anima(file)
+        except Exception as e:
+            st.error(f"Non riesco a leggere il file: {e}")
+            return
+        nomi = [i["nome"] for i in patrimonio.istituti()]
+        predefinito = next((n for n in nomi if "anima" in n.lower() or "mestieri" in n.lower()),
+                           "Mediobanca Premier" if "Mediobanca Premier" in nomi else (nomi[0] if nomi else ""))
+        ist = st.selectbox("A quale istituto del patrimonio appartiene il fondo pensione?", nomi or [predefinito],
+                           index=(nomi.index(predefinito) if predefinito in nomi else 0), key=f"pcon_ist_{v}")
+        st.success(f"Letti **{len(nuovi)}** contributi dal {nuovi['data'].min():%d/%m/%Y} al "
+                   f"{nuovi['data'].max():%d/%m/%Y} · totale **{_euro(nuovi['importo'].sum())}**")
+        st.dataframe(nuovi.style.format({"importo": _euro}), hide_index=True, width="content")
+        if st.button(f"⬆️ Registra {len(nuovi)} contributi", type="primary"):
+            with db.connessione() as conn:
+                prima = conn.total_changes
+                conn.executemany("INSERT OR IGNORE INTO pat_contributi (istituto, data, importo, dettaglio) "
+                                 "VALUES (?,?,?,?)", [(ist, r.data.isoformat(), float(r.importo), r.dettaglio)
+                                                      for r in nuovi.itertuples()])
+                n = conn.total_changes - prima
+            _flash(f"Registrati {n} contributi" + (f" ({len(nuovi) - n} già presenti)" if len(nuovi) > n else "")
+                   + ".", "🏢")
+            st.session_state["pcon_v"] = v + 1
+            st.rerun()
+    tot = db.leggi("SELECT istituto, COUNT(*) AS n, SUM(importo) AS tot, MAX(data) AS al FROM pat_contributi "
+                   "GROUP BY istituto")
+    for r in tot:
+        st.caption(f"Registrati per **{r['istituto']}**: {r['n']} contributi, {_euro(r['tot'])}, fino al "
+                   f"{pd.to_datetime(r['al']):%d/%m/%Y}.")
+
+
 def _sezione_ricevute() -> None:
     st.markdown("##### 🧾 Ricevute delle polizze")
     st.caption("Carica le **ricevute di pagamento dei premi** (PDF, es. Generali), anche più insieme. Trovo il "
@@ -2125,6 +2345,8 @@ PROMEMORIA = [
     ("🌍 Wise", "transaction-history (.csv)", "🔍 Controllo estratti", "mese", ("Carta Wise",)),
     ("🏛️ Patrimonio", "Fineco *Patrimonio totale* (.xls), Mediobanca *I miei titoli* (.csv), K&H estratti PDF",
      "🏦 Patrimonio", "mese", "patrimonio"),
+    ("🏢 Fondo pensione (Anima)", "dal sito Anima l'export dei movimenti (export-transactions.xlsx)",
+     "📥 Importa / Esporta → Contributi al fondo pensione", "trimestre", "contributi"),
     ("🩺 Rimborsi FASI", "PDF della liquidazione", "📥 Importa / Esporta → FASI", "quando arrivano", None),
     ("🧾 Ricevute Generali", "PDF delle quietanze", "📥 Importa / Esporta → ricevute", "quando arrivano", None),
     ("🛡️ Polizze e fondo pensione", "riepiloghi Generali e prospetto Anima (PDF)", "🏦 Patrimonio", "anno", None),
@@ -2146,13 +2368,16 @@ def _promemoria() -> None:
         if not giorno:
             return "⚪ mai caricato"
         g = pd.to_datetime(giorno).date()
-        limite = {"mese": 40, "anno": 400}.get(ogni, 40)
+        limite = {"mese": 40, "trimestre": 100, "anno": 400}.get(ogni, 40)
         pallino = "🟢" if (oggi - g).days <= limite else ("🟠" if (oggi - g).days <= 2 * limite else "🔴")
         return f"{pallino} fino al {g:%d/%m/%Y}"
 
     righe = ["| Cosa | File da scaricare | Dove caricarlo | Ogni | Nell'app |", "|---|---|---|---|---|"]
     for cosa, file_, dove, ogni, fonte in PROMEMORIA:
-        if fonte == "patrimonio":
+        if fonte == "contributi":
+            r = db.leggi("SELECT MAX(data) AS al FROM pat_contributi")
+            stato_ = stato(r[0]["al"] if r else None, "trimestre")
+        elif fonte == "patrimonio":
             stato_ = "<br>".join(f"{f['nome']}: {stato(f['al'], ogni)}" for f in foto) or "⚪ mai caricato"
         elif fonte:
             date_ = [ultimi[m] for m in fonte if ultimi.get(m)]
@@ -2259,6 +2484,8 @@ def sezione_import_export(df: pd.DataFrame) -> None:
     _sezione_ricevute()
     st.divider()
     _sezione_collegamenti_file()
+    st.divider()
+    _sezione_contributi()
     st.divider()
     _importazioni()
     st.divider()
@@ -2451,7 +2678,7 @@ def contesto_ai() -> str:
 # ==========================================================================
 SEZIONI = ["➕ Nuovo movimento", "📅 Spese mensili", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue",
            "🗓️ Spese dell'anno mese per mese", "💎 Investimenti e assicurazioni", "💰 Entrate",
-           "⚖️ Bilancio entrate-uscite", "🔄 Flussi di liquidità", "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi",
+           "⚖️ Bilancio entrate-uscite", "🔄 Flussi e rendimenti", "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi",
            "📥 Importa / Esporta"]
 
 
@@ -2465,6 +2692,8 @@ def render():
     dfa = per_competenza(df)     # rimborsi collegati alle spese: contano nel mese della spesa
     if not df.empty:
         _kpi(dfa)
+    if st.session_state.get("pat_sezione") not in (None, *SEZIONI):
+        st.session_state.pop("pat_sezione")       # sezione rinominata in un aggiornamento
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="pat_sezione", label_visibility="collapsed")
     st.divider()
     pagine = {
@@ -2477,7 +2706,7 @@ def render():
         "💎 Investimenti e assicurazioni": lambda: sezione_inv_ass(dfa),
         "💰 Entrate": lambda: sezione_entrate(dfa),
         "⚖️ Bilancio entrate-uscite": lambda: sezione_bilancio(dfa),
-        "🔄 Flussi di liquidità": lambda: sezione_flussi(dfa),
+        "🔄 Flussi e rendimenti": lambda: sezione_flussi(dfa),
         "🏦 Patrimonio": patrimonio.sezione_patrimonio,
         "🔍 Controllo estratti": lambda: sezione_controllo(df),
         "⚙️ Categorie e metodi": sezione_impostazioni,
