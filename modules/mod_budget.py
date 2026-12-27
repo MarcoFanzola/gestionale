@@ -768,7 +768,7 @@ def _elenco_collegamenti() -> None:
             "Spesa": [f"{pd.to_datetime(d):%d/%m/%Y} {x}" for d, x in zip(t["data_s"], t["spesa"])],
             "Spesa €": t["importo_s"], "Rimborsato €": t["collegato"],
             "Residuo spesa €": t["importo_s"] - t.groupby("sid")["collegato"].transform("sum"),
-            "Origine": t["origine"].map(lambda o: "FASI" if o == "FASI" else "manuale")})
+            "Origine": t["origine"].map(lambda o: {"FASI": "FASI", "file": "da file"}.get(o, "manuale"))})
         st.dataframe(vista, hide_index=True, width="stretch",
                      column_config={k: st.column_config.NumberColumn(k, format="localized", step=0.01)
                                     for k in ("Spesa €", "Rimborsato €", "Residuo spesa €")})
@@ -1748,6 +1748,65 @@ def _sezione_fasi() -> None:
                                         for k in ("Pagato", "Rimborsato", "Costo netto")})
 
 
+COLONNE_COLLEGAMENTI = ["Spesa data", "Spesa descrizione", "Spesa importo", "Rimborso data",
+                        "Rimborso descrizione", "Rimborso importo", "Importo collegato"]
+
+
+def _trova_movimento(data_m, descrizione: str, importo: float) -> int | None:
+    """Movimento con stessa data e importo (e, se ce n'è più d'uno, stessa descrizione)."""
+    giorno = pd.to_datetime(data_m, dayfirst=True).date().isoformat()
+    righe = db.leggi("SELECT id, descrizione FROM pat_movimenti WHERE data=? AND abs(importo - ?) < 0.006",
+                     (giorno, float(importo)))
+    if len(righe) == 1:
+        return righe[0]["id"]
+    uguali = [r for r in righe if r["descrizione"].strip().upper() == str(descrizione).strip().upper()]
+    return uguali[0]["id"] if len(uguali) >= 1 else None
+
+
+def _sezione_collegamenti_file() -> None:
+    st.markdown("##### 🔗 Collegamenti rimborsi da file")
+    st.caption("Collega in blocco rimborsi e spese già registrati, da un file Excel con le colonne: "
+               + ", ".join(f"**{c}**" for c in COLONNE_COLLEGAMENTI) + ". Ogni riga collega un rimborso a una "
+               "spesa per l'importo indicato. I collegamenti restano visibili in 📅 Spese mensili → 📒 Rimborsi "
+               "collegati, e si possono scollegare come quelli fatti a mano.")
+    v = st.session_state.get("pcf_v", 0)
+    f = st.file_uploader("File dei collegamenti", type=["xlsx"], key=f"pcf_file_{v}")
+    if not f:
+        return
+    try:
+        t = pd.read_excel(f)
+    except Exception as e:
+        st.error(f"File non leggibile: {e}")
+        return
+    mancano = [c for c in COLONNE_COLLEGAMENTI if c not in t.columns]
+    if mancano:
+        st.error("Mancano le colonne: " + ", ".join(mancano))
+        return
+    righe, piano = [], []
+    for _, r in t.dropna(subset=["Spesa importo", "Rimborso importo"]).iterrows():
+        sid = _trova_movimento(r["Spesa data"], r["Spesa descrizione"], r["Spesa importo"])
+        rid = _trova_movimento(r["Rimborso data"], r["Rimborso descrizione"], r["Rimborso importo"])
+        ok = sid is not None and rid is not None
+        righe.append({"": "✅" if ok else "❌", "Spesa": f"{pd.to_datetime(r['Spesa data'], dayfirst=True):%d/%m/%Y} "
+                      f"{r['Spesa descrizione']} · {_euro(r['Spesa importo'])}",
+                      "Rimborso": f"{pd.to_datetime(r['Rimborso data'], dayfirst=True):%d/%m/%Y} "
+                      f"{r['Rimborso descrizione']} · {_euro(r['Rimborso importo'])}",
+                      "Collegato": _euro(r["Importo collegato"]),
+                      "Esito": "pronto" if ok else ("spesa non trovata" if sid is None else "rimborso non trovato")})
+        if ok:
+            piano.append((rid, sid, round(float(r["Importo collegato"]), 2)))
+    st.dataframe(pd.DataFrame(righe), hide_index=True, width="stretch")
+    if piano and st.button(f"🔗 Crea {len(piano)} collegamenti", type="primary", key=f"pcf_ok_{v}"):
+        db.backup(f"prima_collegamenti_{datetime.now():%Y%m%d_%H%M}.db")
+        with db.connessione() as conn:
+            conn.executemany("""INSERT INTO pat_rimborsi (rimborso_id, spesa_id, importo, origine) VALUES (?,?,?,'file')
+                                ON CONFLICT (rimborso_id, spesa_id) DO UPDATE SET importo = excluded.importo,
+                                origine = excluded.origine""", piano)
+        _flash(f"Collegamenti creati: {len(piano)}", "🔗")
+        st.session_state["pcf_v"] = v + 1
+        st.rerun()
+
+
 def _sezione_ricevute() -> None:
     st.markdown("##### 🧾 Ricevute delle polizze")
     st.caption("Carica le **ricevute di pagamento dei premi** (PDF, es. Generali), anche più insieme. Trovo il "
@@ -1922,6 +1981,8 @@ def sezione_import_export(df: pd.DataFrame) -> None:
     _sezione_fasi()
     st.divider()
     _sezione_ricevute()
+    st.divider()
+    _sezione_collegamenti_file()
     st.divider()
     _importazioni()
     st.divider()
