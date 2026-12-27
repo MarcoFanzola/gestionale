@@ -316,6 +316,25 @@ def per_competenza(df: pd.DataFrame) -> pd.DataFrame:
         ["data", "id"], ascending=False, ignore_index=True)
 
 
+def investimento_netto(x: pd.DataFrame) -> float:
+    """Investito − disinvestito (le rendite finanziarie sono entrate e qui non contano)."""
+    return x[x["tipo"] == "Investimento"]["importo"].sum() - x[x["categoria"] == "Disinvestimenti"]["importo"].sum()
+
+
+def istituto_di(metodo, descrizione) -> str:
+    """Banca/istituto di un movimento, dal metodo di pagamento (e dalla descrizione per i casi ambigui)."""
+    m, d = str(metodo or "").upper(), str(descrizione or "").upper()
+    if "MEDIOBANCA" in m or re.search(r"\bMEDI\b|MEDIOBANCA", d):
+        return "Mediobanca Premier"
+    if "K&H" in m or re.search(r"\bKBC\b|K&H", d):
+        return "K&H"
+    if "WISE" in m:
+        return "Wise"
+    if "FINECO" in m or m in ("BONIFICO", "BANCOMAT") or "FINECO" in d:
+        return "Fineco"
+    return m.title() or "Altro"
+
+
 def _mappa_tipi() -> dict:
     return {c["nome"]: c["tipo"] for c in _categorie(False)}
 
@@ -525,7 +544,7 @@ def sezione_nuovo() -> None:
 # Sezione: spese mensili
 # ==========================================================================
 FILTRI_MESE = {"Tutti": None, "🧾 Spese correnti": ["Spesa corrente"], "🏛️ Tasse e addebiti": ["Tasse"],
-               "🛡️ Assicurazioni": ["Assicurazione"], "📈 Investimenti": ["Investimento"], "💰 Entrate": ["Entrata"], "🔁 Giroconti": ["Giroconto"]}
+               "🛡️ Assicurazioni": ["Assicurazione"], "📈 Investimenti": ["Investimento", "Disinvestimenti"], "💰 Entrate": ["Entrata"], "🔁 Giroconti": ["Giroconto"]}
 
 
 def sezione_mese(df: pd.DataFrame) -> None:
@@ -542,14 +561,18 @@ def sezione_mese(df: pd.DataFrame) -> None:
     anno, mese = periodi[etichette.index(scelta)]
     d = df[(df["anno"] == anno) & (df["mese"] == mese)]
     tot = {t: d[d["tipo"] == t]["importo"].sum() for t in TIPI}
-    uscite = tot["Spesa corrente"] + tot["Tasse"] + tot["Assicurazione"] + tot["Investimento"]
+    inv_netto = investimento_netto(d)
+    disinv = d[d["categoria"] == "Disinvestimenti"]["importo"].sum()
+    uscite = tot["Spesa corrente"] + tot["Tasse"] + tot["Assicurazione"] + inv_netto
     c = st.columns(5)
     c[0].metric("🧾 Spese correnti", _euro(tot["Spesa corrente"]))
     c[1].metric("🏛️ Tasse e addebiti", _euro(tot["Tasse"]), help="F24, bolli, imposte e addebiti bancari (canoni, commissioni)")
     c[2].metric("🛡️ Assicurazioni", _euro(tot["Assicurazione"]),
                 help="Premi di polizze vita e previdenza (es. Generali, P-Plan) e di coperture assicurative")
-    c[3].metric("📈 Investimenti", _euro(tot["Investimento"]))
-    c[4].metric("Σ Totale uscite", _euro(uscite), help="Spese correnti + tasse e addebiti + assicurazioni + investimenti")
+    c[3].metric("📈 Investimenti netti", _euro(inv_netto),
+                help=f"Investito {_euro(tot['Investimento'])} − disinvestito {_euro(disinv)}")
+    c[4].metric("Σ Totale uscite", _euro(uscite),
+                help="Spese correnti + tasse e addebiti + assicurazioni + investimenti netti")
     extra = []
     if tot["Entrata"]:
         extra.append(f"💰 entrate **{_euro(tot['Entrata'])}**")
@@ -563,7 +586,10 @@ def sezione_mese(df: pd.DataFrame) -> None:
 
     filtro = st.segmented_control("Mostra", list(FILTRI_MESE), default="Tutti", key=f"psm_filtro",
                                   label_visibility="collapsed") or "Tutti"
-    vista = d if FILTRI_MESE[filtro] is None else d[d["tipo"].isin(FILTRI_MESE[filtro])]
+    vista = d if FILTRI_MESE[filtro] is None else d[d["tipo"].isin(FILTRI_MESE[filtro])
+                                                    | d["categoria"].isin(FILTRI_MESE[filtro])]
+    if filtro == "🔁 Giroconti":
+        vista = vista[vista["categoria"] != "Disinvestimenti"]
     # una riga per spesa con il solo costo residuo: i rimborsi collegati non compaiono a parte
     rimb = d[d["collegato_a"].notna()].groupby("collegato_a")["importo"].sum()
     vista = vista[vista["collegato_a"].isna()].sort_values(["data", "id"], ascending=False).copy()
@@ -571,8 +597,10 @@ def sezione_mese(df: pd.DataFrame) -> None:
     vista["pagato"] = vista["importo"].where(vista["rimborsato"].notna())
     vista["importo"] = vista["importo"] - vista["rimborsato"].fillna(0)
     vista["descrizione"] = [("↩️ " if pd.notna(r) else "") + x for x, r in zip(vista["descrizione"], vista["rimborsato"])]
+    totale_vista = investimento_netto(vista) if filtro == "📈 Investimenti" else vista["importo"].sum()
     st.markdown(f"**{len(vista)}** movimenti" + ("" if filtro == "Tutti" else
-                                                 f" · totale **{_euro(vista['importo'].sum())}**")
+                                                 f" · totale **{_euro(totale_vista)}**"
+                                                 + (" netto" if filtro == "📈 Investimenti" else ""))
                 + (f" · ↩️ {int(vista['rimborsato'].notna().sum())} spese ridotte da rimborsi collegati"
                    if vista["rimborsato"].notna().any() else ""))
     tabella = vista[["data", "descrizione", "importo", "pagato", "rimborsato", "categoria", "metodo", "note"]].copy()
@@ -1078,7 +1106,8 @@ def _tabella_mesi(df: pd.DataFrame, anno: int) -> pd.DataFrame:
             continue
         tot = {t: x[x["tipo"] == t]["importo"].sum() for t in TIPI}
         righe.append({"Mese": MESI[m - 1], "Spese correnti": tot["Spesa corrente"], "Tasse e addebiti": tot["Tasse"],
-                      "Assicurazioni": tot["Assicurazione"], "Investimenti": tot["Investimento"], "Entrate": tot["Entrata"],
+                      "Assicurazioni": tot["Assicurazione"], "Investimenti netti": investimento_netto(x),
+                      "Entrate": tot["Entrata"],
                       "Risparmio": tot["Entrata"] - tot["Spesa corrente"] - tot["Tasse"]})
     t = pd.DataFrame(righe)
     if not t.empty:
@@ -1097,8 +1126,8 @@ def sezione_riepilogo(df: pd.DataFrame) -> None:
     t = _tabella_mesi(df, anno)
     if not (df[(df["anno"] == anno) & (df["tipo"] == "Entrata")]["importo"].sum()):
         t = t.drop(columns=["Entrate", "Risparmio"])
-    for k in ("Assicurazioni", "Investimenti"):
-        if k in t and not t[k].sum():
+    for k in ("Assicurazioni", "Investimenti netti"):
+        if k in t and not t[k].abs().sum():
             t = t.drop(columns=[k])
     st.dataframe(t.style.format({k: _euro for k in t.columns if k != "Mese"})
                  .apply(lambda r: ["font-weight:700" if r["Mese"] == "TOTALE" else "" for _ in r], axis=1),
@@ -1283,9 +1312,9 @@ def sezione_mesi_anno(df: pd.DataFrame) -> None:
 # ==========================================================================
 # Sezione: investimenti e assicurazioni
 # ==========================================================================
-_PREFISSI_GENERICI = re.compile(r"^(ADDEBITO RATA ASSICURAZIONE|ACQUISTO/SOTTOSCRIZIONE|SOTTOSCRIZIONE|"
+_PREFISSI_GENERICI = re.compile(r"^(ADDEBITO RATA ASSICURAZIONE|ACQUISTO/SOTTOSCRIZIONE|SOTTOSCRIZIONE|RIMBORSO/VENDITA|"
                                 r"COMPRAVENDITA TITOLI|BONIFICO)\s+-\s+")
-_RUMORE = [re.compile(p) for p in (r"\bDEC\b.*$", r"\b\d{2}[./]\d{2}[./]\d{2,4}\b", r"\bSOTT\.\s*",
+_RUMORE = [re.compile(p) for p in (r"\bDEC\b.*$", r"\b\d{2}[./]\d{2}[./]\d{2,4}\b", r"\bSOTT\.\s*", r"\bRIMB\.\s*",
                                    r"\s+-\s*$", r"\s+IT$", r"\bMOGLIANO VENE\b", r"\bOP\.\s*%\S+.*$")]
 _NOTA_PRODOTTO = re.compile(r"^Prodotto:\s*([^·]+)")
 
@@ -1303,8 +1332,7 @@ def prodotto(descrizione: str, note: str | None) -> str:
 
 
 def sezione_inv_ass(df: pd.DataFrame) -> None:
-    tipi = {"Investimento": "📈 Investimenti", "Assicurazione": "🛡️ Assicurazioni"}
-    d = df[df["tipo"].isin(list(tipi))].copy()
+    d = df[df["tipo"].isin(["Investimento", "Assicurazione"]) | (df["categoria"] == "Disinvestimenti")].copy()
     if d.empty:
         st.info("Nessun investimento o premio assicurativo registrato.")
         return
@@ -1323,32 +1351,56 @@ def sezione_inv_ass(df: pd.DataFrame) -> None:
         st.info("Nessun movimento nel periodo.")
         return
     d["prodotto"] = [prodotto(a, b) for a, b in zip(d["descrizione"], d["note"])]
-    inv = d[d["tipo"] == "Investimento"]["importo"].sum()
+    d["istituto"] = [istituto_di(m, x) for m, x in zip(d["metodo"], d["descrizione"])]
+    disinv_mask = d["categoria"] == "Disinvestimenti"
+    d["valore"] = d["importo"].where(~disinv_mask, -d["importo"])   # i disinvestimenti riducono l'investito
+    investito = d[d["tipo"] == "Investimento"]["importo"].sum()
+    disinvestito = d[disinv_mask]["importo"].sum()
     vita = d[d["categoria"] == regole.CAT_POLIZZE_VITA]["importo"].sum()
     prot = d[(d["tipo"] == "Assicurazione") & (d["categoria"] != regole.CAT_POLIZZE_VITA)]["importo"].sum()
-    c = st.columns(4)
-    c[0].metric("📈 Investimenti", _euro0(inv), help="Fondi, SICAV, ETF, titoli, PAC, fondi pensione")
-    c[1].metric("☂️ Polizze vita e previdenza", _euro0(vita), help="Premi di polizze vita/risparmio e PIP")
-    c[2].metric("🛡️ Assicurazioni protezione", _euro0(prot), help="LTC, viaggio, sport, auto, casa…")
-    c[3].metric("Σ Totale", _euro0(inv + vita + prot))
-    disinv = df[(df["categoria"] == "Disinvestimenti") & (df["anno"] == anno)]
-    if periodo != "Tutto l'anno":
-        disinv = disinv[disinv["mese"] == [MESI[m - 1][:3] for m in range(1, 13)].index(periodo) + 1]
-    if len(disinv):
-        st.caption(f"🔄 Nello stesso periodo hai disinvestito {_euro(disinv['importo'].sum())} "
-                   f"({len(disinv)} operazioni): non sono sottratti qui.")
+
+    st.markdown("##### 📈 Investimenti")
+    c = st.columns(3)
+    c[0].metric("Investito", _euro0(investito), help="Sottoscrizioni di fondi, SICAV, ETF, titoli, PAC")
+    c[1].metric("Disinvestito", _euro0(disinvestito), help="Vendite e rimborsi di titoli e fondi (capitale rientrato). "
+                "Cedole, dividendi e interessi sono rendite finanziarie, cioè entrate, e qui non contano.")
+    c[2].metric("Investimento netto", _euro0(investito - disinvestito), help="Investito − disinvestito")
+    per_ist = d[(d["tipo"] == "Investimento") | disinv_mask].assign(
+        inv=lambda x: x["importo"].where(x["tipo"] == "Investimento", 0.0),
+        dis=lambda x: x["importo"].where(x["categoria"] == "Disinvestimenti", 0.0)).groupby("istituto")[["inv", "dis"]].sum()
+    if len(per_ist):
+        per_ist["netto"] = per_ist["inv"] - per_ist["dis"]
+        per_ist = per_ist.sort_values("inv", ascending=False)
+        per_ist.loc["TOTALE"] = per_ist.sum()
+        tab_ist = per_ist.reset_index().rename(columns={"istituto": "Banca / istituto", "inv": "Investito",
+                                                        "dis": "Disinvestito", "netto": "Investimento netto"})
+        st.dataframe(tab_ist.style.format({k: _euro for k in ("Investito", "Disinvestito", "Investimento netto")})
+                     .set_properties(subset=["Investito", "Disinvestito", "Investimento netto"],
+                                     **{"text-align": "right"})
+                     .apply(lambda r: ["font-weight:700" if r.iloc[0] == "TOTALE" else "" for _ in r], axis=1),
+                     hide_index=True, width="content",
+                     column_config={"Banca / istituto": st.column_config.TextColumn(width=180),
+                                    **{k: st.column_config.TextColumn(width=150)
+                                       for k in ("Investito", "Disinvestito", "Investimento netto")}})
+    st.markdown("##### 🛡️ Assicurazioni")
+    c = st.columns(3)
+    c[0].metric("☂️ Polizze vita e previdenza", _euro0(vita), help="Premi di polizze vita/risparmio e PIP")
+    c[1].metric("🛡️ Assicurazioni protezione", _euro0(prot), help="LTC, viaggio, sport, auto, casa…")
+    c[2].metric("Σ Totale premi", _euro0(vita + prot))
 
     st.markdown("##### Per prodotto")
+    st.caption("I disinvestimenti compaiono con il segno meno.")
     mesi_col = [MESI[m - 1][:3] for m in sorted(int(m) for m in d["mese"].unique())]
     d["mese_breve"] = d["mese"].map(lambda m: MESI[int(m) - 1][:3])
-    piv = d.pivot_table(index=["categoria", "prodotto"], columns="mese_breve", values="importo", aggfunc="sum")
+    piv = d.pivot_table(index=["categoria", "prodotto"], columns="mese_breve", values="valore", aggfunc="sum")
     piv = piv.reindex(columns=mesi_col)
     piv["Totale"] = piv.sum(axis=1)
     piv["N."] = d.groupby(["categoria", "prodotto"]).size()
-    ordine_cat = {"Investimenti": 0, regole.CAT_POLIZZE_VITA: 1, "Assicurazioni": 2}
+    ordine_cat = {"Investimenti": 0, "Disinvestimenti": 1, regole.CAT_POLIZZE_VITA: 2, "Assicurazioni": 3}
     piv = piv.reset_index()
     piv["_o"] = piv["categoria"].map(lambda c: ordine_cat.get(c, 9))
-    piv = piv.sort_values(["_o", "Totale"], ascending=[True, False]).drop(columns="_o")
+    piv["_a"] = piv["Totale"].abs()
+    piv = piv.sort_values(["_o", "_a"], ascending=[True, False]).drop(columns=["_o", "_a"])
     piv = piv.rename(columns={"categoria": "Categoria", "prodotto": "Prodotto"})
     piv = piv[["Categoria", "Prodotto", "N.", "Totale"] + mesi_col]
     for k in ["Totale"] + mesi_col:
@@ -1363,8 +1415,8 @@ def sezione_inv_ass(df: pd.DataFrame) -> None:
                                 **{k: st.column_config.TextColumn(k, width=105) for k in mesi_col}})
 
     with st.expander(f"📋 Tutti i movimenti ({len(d)})"):
-        tab = d.sort_values("data", ascending=False)[["data", "descrizione", "prodotto", "importo", "categoria",
-                                                       "metodo", "note"]].copy()
+        tab = d.sort_values("data", ascending=False)[["data", "descrizione", "prodotto", "valore", "categoria",
+                                                       "istituto", "note"]].copy().rename(columns={"valore": "importo"})
         tab["note"] = tab["note"].fillna("")
         st.dataframe(tab, hide_index=True, width="stretch",
                      column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
@@ -1372,7 +1424,7 @@ def sezione_inv_ass(df: pd.DataFrame) -> None:
                                     "prodotto": "Prodotto",
                                     "importo": st.column_config.NumberColumn("Importo €", format="localized",
                                                                              step=0.01),
-                                    "categoria": "Categoria", "metodo": "Metodo", "note": "Note"})
+                                    "categoria": "Categoria", "istituto": "Istituto", "note": "Note"})
     st.caption("Il prodotto viene dalla descrizione del movimento. Per dargli un nome preciso scrivi nelle note "
                "**Prodotto: nome** (dalla sezione 📋 Movimenti), oppure carica le ricevute delle polizze in "
                "📥 Importa / Esporta.")
@@ -1499,8 +1551,8 @@ def _bilancio(d: pd.DataFrame, gruppo: str) -> pd.DataFrame:
         righe.append({gruppo: chiave, "Entrate": tot["Entrata"], "Spese correnti": tot["Spesa corrente"],
                       "Tasse e addebiti": tot["Tasse"], "Uscite": uscite, "Risparmio": risp,
                       "% risparmio": risp / tot["Entrata"] if tot["Entrata"] else None,
-                      "Assicurazioni": tot["Assicurazione"], "Investito": tot["Investimento"],
-                      "Resta in liquidità": risp - tot["Assicurazione"] - tot["Investimento"]})
+                      "Assicurazioni": tot["Assicurazione"], "Investito netto": investimento_netto(x),
+                      "Resta in liquidità": risp - tot["Assicurazione"] - investimento_netto(x)})
     return pd.DataFrame(righe)
 
 
@@ -1553,7 +1605,8 @@ def sezione_bilancio(df: pd.DataFrame) -> None:
                 f"{principale['% risparmio']:.0%} delle entrate".replace(".", ",")
                 if principale["% risparmio"] is not None else None,
                 delta_color="normal" if principale["Risparmio"] >= 0 else "inverse")
-    c[3].metric(f"📈 Investito {nome}", _euro0(principale["Investito"]))
+    c[3].metric(f"📈 Investito netto {nome}", _euro0(principale["Investito netto"]),
+                help="Investito − disinvestito")
 
     tabella = t.rename(columns={etichetta: etichetta.capitalize()})
     col_euro = [k for k in tabella.columns if k not in (etichetta.capitalize(), "% risparmio")]
