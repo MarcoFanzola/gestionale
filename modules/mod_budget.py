@@ -65,6 +65,7 @@ METODI_INIZIALI = [  # nome, tipo, attivo
     ("Bonifico", "Conto", 1), ("Carta Fineco", "Carta", 1), ("Carta K&H", "Carta", 1),
     ("Carta Wise", "Carta", 1), ("Bancomat", "Carta", 1), ("Contanti", "Contanti", 1),
     ("Assegno", "Conto", 0), ("Visa (storico)", "Carta", 0), ("Carta (storico)", "Carta", 0),
+    ("Dossier titoli Fineco", "Conto", 1),
 ]
 # Nomi delle colonne del vecchio file Excel -> metodo
 ALIAS_METODI = {"VISA": "Visa (storico)", "CARTA": "Carta (storico)", "BONIFICO": "Bonifico",
@@ -130,6 +131,10 @@ def init_db(conn):
     if not conn.execute("SELECT COUNT(*) FROM pat_metodi").fetchone()[0]:
         conn.executemany("INSERT INTO pat_metodi (nome, tipo, attivo, ordine) VALUES (?,?,?,?)",
                          [(n, t, a, k) for k, (n, t, a) in enumerate(METODI_INIZIALI)])
+    # metodi aggiunti dopo la prima installazione (es. il dossier titoli Fineco)
+    gia = {r[0] for r in conn.execute("SELECT nome FROM pat_metodi")}
+    conn.executemany("INSERT INTO pat_metodi (nome, tipo, attivo, ordine) VALUES (?,?,?,?)",
+                     [(n, t, a, k) for k, (n, t, a) in enumerate(METODI_INIZIALI) if n not in gia])
     colonne = {r[1] for r in conn.execute("PRAGMA table_info(pat_movimenti)")}
     if "confermato" not in colonne:
         # controlli che hai già verificato per questo movimento (es. "inv", "disinv"): non vengono più proposti
@@ -167,6 +172,18 @@ def _migrazioni() -> None:
     # v2: le commissioni bancarie sono addebiti, non spese correnti
     db.esegui("UPDATE pat_categorie SET tipo='Tasse' WHERE nome='Commissioni bancarie' AND tipo!='Tasse'")
     _migrazione_assicurazioni()
+    # v5: rimborsi/vendite di titoli registrati come giroconto (vecchie importazioni) -> disinvestimenti
+    if db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='pat_disinv_v1'") is None:
+        cid = _ids("pat_categorie")
+        righe = db.leggi("""SELECT m.id, m.descrizione FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
+                            WHERE c.nome='Giroconto'""")
+        da_spostare = [(cid["Disinvestimenti"], r["id"]) for r in righe
+                       if regole.e_disinvestimento(r["descrizione"]) and "GIROCONTO" not in r["descrizione"].upper()]
+        if da_spostare and "Disinvestimenti" in cid:
+            with db.connessione() as conn:
+                conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?", da_spostare)
+        db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('pat_disinv_v1', ?)",
+                  (f"{len(da_spostare)} movimenti spostati il {date.today():%d/%m/%Y}",))
     # v4: i rimborsi FASI già applicati diventano rimborsi collegati alle spese
     db.esegui("""INSERT OR IGNORE INTO pat_rimborsi (rimborso_id, spesa_id, importo, origine)
                  SELECT rimborso_id, spesa_id, SUM(liquidato), 'FASI' FROM pat_fasi
@@ -1958,12 +1975,77 @@ def esporta_excel(df: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
+# Promemoria dei file da caricare: (cosa, file da scaricare, dove caricarlo, ogni quanto, metodi o istituto da cui
+# ricavare l'ultimo dato presente). Solo descrizioni: nessun dato personale.
+PROMEMORIA = [
+    ("🏦 Fineco (conto, carta e titoli)", "report **estratto conto** dal 1° gennaio a oggi (movements_….xlsx): "
+     "quando crei il report **flagga «Trading» e «Carta di credito»**, così contiene anche le spese della carta, "
+     "gli acquisti e le vendite di titoli e i piani di accumulo",
+     "📥 Importa / Esporta (entrate e vendite di titoli) e poi 🔍 Controllo estratti (spese e investimenti)", "mese",
+     ("Conto Fineco", "Carta Fineco")),
+    ("🏦 Conto Mediobanca Premier", "lista movimenti (.csv)", "🔍 Controllo estratti", "mese",
+     ("Conto Mediobanca",)),
+    ("🇭🇺 K&H", "számlatörténet (.xls) del conto in euro, in fiorini e del conto titoli", "🔍 Controllo estratti",
+     "mese", ("Carta K&H", "Conto K&H")),
+    ("🌍 Wise", "transaction-history (.csv)", "🔍 Controllo estratti", "mese", ("Carta Wise",)),
+    ("🏛️ Patrimonio", "Fineco *Patrimonio totale* (.xls), Mediobanca *I miei titoli* (.csv), K&H estratti PDF",
+     "🏦 Patrimonio", "mese", "patrimonio"),
+    ("🩺 Rimborsi FASI", "PDF della liquidazione", "📥 Importa / Esporta → FASI", "quando arrivano", None),
+    ("🧾 Ricevute Generali", "PDF delle quietanze", "📥 Importa / Esporta → ricevute", "quando arrivano", None),
+    ("🛡️ Polizze e fondo pensione", "riepiloghi Generali e prospetto Anima (PDF)", "🏦 Patrimonio", "anno", None),
+]
+
+
+def _promemoria() -> None:
+    """Lista dei file da caricare periodicamente, con la data dell'ultimo dato già presente nell'app."""
+    ultimi = {r["nome"]: r["al"] for r in db.leggi(
+        "SELECT m.nome, MAX(p.data) AS al FROM pat_movimenti p JOIN pat_metodi m ON m.id=p.metodo_id GROUP BY m.nome")}
+    try:
+        foto = db.leggi("SELECT i.nome, MAX(v.data) AS al FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id "
+                        "WHERE i.attivo=1 GROUP BY i.nome ORDER BY i.ordine, i.nome")
+    except Exception:
+        foto = []
+    oggi = date.today()
+
+    def stato(giorno, ogni) -> str:
+        if not giorno:
+            return "⚪ mai caricato"
+        g = pd.to_datetime(giorno).date()
+        limite = {"mese": 40, "anno": 400}.get(ogni, 40)
+        pallino = "🟢" if (oggi - g).days <= limite else ("🟠" if (oggi - g).days <= 2 * limite else "🔴")
+        return f"{pallino} fino al {g:%d/%m/%Y}"
+
+    righe = ["| Cosa | File da scaricare | Dove caricarlo | Ogni | Nell'app |", "|---|---|---|---|---|"]
+    for cosa, file_, dove, ogni, fonte in PROMEMORIA:
+        if fonte == "patrimonio":
+            stato_ = "<br>".join(f"{f['nome']}: {stato(f['al'], ogni)}" for f in foto) or "⚪ mai caricato"
+        elif fonte:
+            date_ = [ultimi[m] for m in fonte if ultimi.get(m)]
+            stato_ = stato(min(date_) if date_ else None, ogni)   # più fonti: conta la meno aggiornata
+        else:
+            stato_ = "—"
+        righe.append(f"| **{cosa}** | {file_} | {dove} | {ogni} | {stato_} |")
+    with st.expander("📋 Cosa caricare per avere il quadro aggiornato", expanded=True):
+        st.markdown("\n".join(righe), unsafe_allow_html=True)
+        st.caption("🟢 aggiornato · 🟠 da aggiornare · 🔴 fermo da tempo. I file si possono ricaricare anche se si "
+                   "sovrappongono a quelli già caricati: i movimenti già presenti vengono saltati. Dopo i caricamenti "
+                   "del mese: in 📅 Spese mensili collega i rimborsi alle spese e in 🔍 Controllo estratti verifica "
+                   "che non manchi nulla.")
+
+
 def sezione_import_export(df: pd.DataFrame) -> None:
+    _promemoria()
+    st.divider()
     st.markdown("##### 📥 Importa movimenti da Excel")
     st.caption("Puoi caricare:\n"
                "- l'**export dei movimenti del conto Fineco** (.xlsx, così come lo scarichi dal sito): vengono "
                "importate le **entrate** con la categoria già proposta (stipendio, dividendi e cedole, rimborsi, "
-               "giroconti dai tuoi altri conti);\n"
+               "giroconti dai tuoi altri conti, vendite di titoli come disinvestimenti); le spese, la carta e gli "
+               "acquisti di titoli si aggiungono poi da 🔍 Controllo estratti con lo stesso file;\n"
+               "- i **movimenti del dossier titoli Fineco** (*Lista_Titoli.xlsx*), solo per i periodi non coperti "
+               "dall'export del conto: acquisti di titoli, ETF e fondi "
+               "(anche i piani di accumulo) diventano **Investimenti**, vendite e rimborsi **Disinvestimenti**; il "
+               "portafoglio remunerato e i proventi reinvestiti non vengono importati;\n"
                "- un **Excel tuo** con le colonne **Data, Descrizione, Importo, Metodo** (facoltative **Categoria** "
                "e **Note**).\n\n"
                "I movimenti già presenti (stessa data, descrizione, importo e conto) vengono saltati: puoi "
@@ -1973,7 +2055,9 @@ def sezione_import_export(df: pd.DataFrame) -> None:
     if file:
         info = {}
         try:
-            if banche.e_fineco_movimenti(file):
+            if banche.e_fineco_dossier(file):
+                nuovi, info = banche.leggi_fineco_dossier(file)
+            elif banche.e_fineco_movimenti(file):
                 nuovi, info = banche.leggi_fineco_movimenti(file)
             else:
                 file.seek(0)
@@ -1986,11 +2070,16 @@ def sezione_import_export(df: pd.DataFrame) -> None:
             return
         testo = (f"Letti **{len(nuovi)}** movimenti dal {nuovi['data'].min():%d/%m/%Y} "
                  f"al {nuovi['data'].max():%d/%m/%Y}")
-        if info.get("banca"):
+        if info.get("dossier"):
+            testo = f"**{info['banca']}** · " + testo.replace("movimenti", "operazioni")
+            st.caption(f"Ignorate {info['ignorati']} righe che non sono movimenti di denaro: portafoglio remunerato "
+                       "(prestito titoli, acquisto e vendita uguali nello stesso giorno) e proventi reinvestiti nei "
+                       "fondi.")
+        elif info.get("banca"):
             testo = f"**{info['banca']}** · " + testo.replace("movimenti", "entrate") + \
                     f" · totale {_euro(nuovi['importo'].sum())}"
         st.success(testo)
-        if info.get("uscite_ignorate"):
+        if info.get("uscite_ignorate") and not info.get("dossier"):
             st.caption(f"Le {info['uscite_ignorate']} uscite del file non vengono importate: serviranno al "
                        "controllo incrociato con le spese che hai già registrato (in preparazione).")
         if info.get("banca"):
@@ -2056,7 +2145,8 @@ def _riga_app(r) -> str:
 
 def sezione_controllo(df: pd.DataFrame) -> None:
     st.caption("Carica gli estratti scaricati dalla banca: **carta Fineco** (estratti mensili e movimenti del "
-               "mese, .xlsx), **conto Fineco** (movimenti, .xlsx), **conto Mediobanca** (lista movimenti, .csv), **K&H** "
+               "mese, .xlsx), **conto Fineco** (movimenti, .xlsx: l'export completo contiene anche la carta di credito e gli acquisti di "
+               "titoli e fondi, quindi l'estratto della carta non serve più), **conto Mediobanca** (lista movimenti, .csv), **K&H** "
                "(számlatörténet .xls di ogni conto: euro, fiorini, conti titoli — i fiorini sono convertiti al cambio "
                "BCE del giorno), **Wise** (transaction-history .csv). "
                "Puoi caricarne tanti insieme. L'app li confronta con i movimenti già registrati (stesso importo, "

@@ -85,17 +85,53 @@ def leggi_conto_fineco(file) -> list[MovBanca]:
     riga = grezzo.index[grezzo[0].astype(str).str.strip() == "Data_Operazione"][0]
     file.seek(0)
     df = pd.read_excel(file, header=riga)
-    df = df[pd.to_numeric(df["Uscite"], errors="coerce").fillna(0) != 0]
+    if "Stato" in df.columns:
+        df = df[~df["Stato"].astype(str).str.contains("annull", case=False)]
+    uscite = pd.to_numeric(df["Uscite"], errors="coerce").fillna(0)
+    entrate = pd.to_numeric(df["Entrate"], errors="coerce").fillna(0)
+    # gli accrediti sulla carta (storni dei negozi) servono ad annullare il relativo addebito
+    storni_carta = (entrate > 0) & df["Descrizione"].astype(str).str.upper().str.startswith("MULTIFUNZIONE")
+    df = df[(uscite != 0) | storni_carta]
     out = []
     for _, r in df.iterrows():
         tipo = re.sub(r"\s+", " ", str(r["Descrizione"])).strip()
         completa = re.sub(r"\s+", " ", str(r.get("Descrizione_Completa", ""))).strip()
+        u = pd.to_numeric(r["Uscite"], errors="coerce")
+        importo = -float(u) if pd.notna(u) and u != 0 else -float(r["Entrate"])
         m = MovBanca(data=pd.to_datetime(r["Data_Operazione"]).date(), testo=f"{tipo} · {completa}",
-                     importo=-float(r["Uscite"]), fonte="Conto Fineco", metodo="Bonifico",
+                     importo=importo, fonte="Conto Fineco", metodo="Bonifico",
                      metodi_match=("Bonifico", "Conto Fineco"))
         _classifica_conto(m, tipo, completa)
         out.append(m)
+    return _unisci_titoli(out)
+
+
+def _unisci_titoli(movimenti: list[MovBanca]) -> list[MovBanca]:
+    """Un ordine di titoli eseguito in più tranche (stesso giorno, stesso titolo) diventa un solo movimento,
+    come nel dossier titoli."""
+    out, per_titolo = [], {}
+    for m in movimenti:
+        titolo = m.extra.get("titolo")
+        if not titolo:
+            out.append(m)
+            continue
+        chiave = (m.data, titolo, m.importo > 0)
+        if chiave in per_titolo:
+            per_titolo[chiave].importo = round(per_titolo[chiave].importo + m.importo, 2)
+        else:
+            per_titolo[chiave] = m
+            out.append(m)
     return out
+
+
+def titolo_fineco(completa: str) -> str:
+    """Nome del titolo o del fondo da 'Compravendita Titoli NEXI Qta/…' o 'Rata Pac: SIC CORE … LU0575777627 …'."""
+    c = re.sub(r"\s+", " ", completa).strip()
+    c = re.sub(r"^Compravendita Titoli\s*", "", c, flags=re.I)
+    c = re.sub(r"\s*Qta/Val\.nom\..*$", "", c, flags=re.I)
+    c = re.sub(r"^(Rata Pac|Acquisto|Sottoscrizione|Rimborso|Vendita)\s*:?\s*(SIC|SGR|FONDO)?\s*", "", c, flags=re.I)
+    c = re.sub(r"\s*Mandato\s*:.*$|\s*Numero ordine.*$|\s*Cliente\s*:.*$", "", c, flags=re.I)
+    return c.upper().strip()[:60]
 
 
 def _beneficiario(completa: str) -> str:
@@ -105,7 +141,24 @@ def _beneficiario(completa: str) -> str:
 
 def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
     t = tipo.lower()
-    if t.startswith("utilizzo carta di credito"):
+    if t.startswith("multifunzione") or t.startswith("carta di credito"):
+        # export completo del conto: contiene anche le singole spese della carta di credito Fineco
+        m.descrizione = _pulisci_esercente(completa or tipo)
+        m.metodo, m.metodi_match = "Carta Fineco", ("Carta Fineco",)
+        m.extra["carta"] = True
+    elif t.startswith("compravendita titoli"):
+        titolo = titolo_fineco(completa)
+        m.descrizione, m.categoria = f"ACQUISTO TITOLI - {titolo}", "Investimenti"
+        m.metodo = "Conto Fineco"
+        m.metodi_match = ("Conto Fineco", "Dossier titoli Fineco", "Bonifico")
+        m.extra["titolo"] = titolo
+    elif t.startswith("acquisto fondi") or t.startswith("sottoscrizione"):
+        titolo = titolo_fineco(completa)
+        m.descrizione, m.categoria = f"SOTTOSCRIZIONE FONDO - {titolo}", "Investimenti"
+        m.metodo = "Conto Fineco"
+        m.metodi_match = ("Conto Fineco", "Dossier titoli Fineco", "Bonifico")
+        m.extra["titolo"] = titolo
+    elif t.startswith("utilizzo carta di credito"):
         m.escluso = "Saldo mensile della carta di credito: il dettaglio è nell'estratto della carta"
     elif t.startswith("pagamento bancomat"):
         m.descrizione = completa.upper()[:70]
@@ -128,7 +181,7 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
     elif regole.categoria_rettifica(f"{tipo} {completa}", entrata=False):
         # tassa trattenuta su dividendi, cedole, interessi: riduce la rendita (non è una spesa)
         m.descrizione, m.categoria = f"{tipo} - {completa[:45]}".upper()[:70], "Rendite finanziarie"
-    elif ("delega f24" in t or "delega i24" in t or "delega f23" in t or t.startswith("ritenuta")
+    elif ("tobin" in t or "delega f24" in t or "delega i24" in t or "delega f23" in t or t.startswith("ritenuta")
           or "impost" in t or "bollo" in t or "pagamento bollettino" in t and "pa" in t.split()):
         m.descrizione = (tipo if ("f24" in t or "i24" in t) else f"{tipo} - {completa[:40]}").upper()
         m.categoria = "Tasse e imposte"
@@ -376,6 +429,9 @@ def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
         if m.extra.get("prelievo") and any(abs(p.importo - m.importo) < 0.01 and abs((p.data - m.data).days) <= 4
                                            for p in prelievi_carta):
             continue
+        if m.extra.get("carta") and any(abs(p.importo - m.importo) < 0.01 and abs((p.data - m.data).days) <= 4
+                                        for p in carta):
+            continue    # stessa spesa già letta dall'estratto della carta
         if m.extra.get("bancomat") and any(abs(p.importo - m.importo) < 0.01 and abs((p.data - m.data).days) <= 4
                                            for p in carta):
             continue
