@@ -402,9 +402,11 @@ def leggi_file_patrimonio(file, nome_file: str) -> dict:
             dati = leggi_kh_pdf(file, nome_file)
     elif nome_file.lower().endswith(".csv"):
         dati = leggi_mediobanca_titoli(file, nome_file)
+        dati["completo"] = True        # tutto il portafoglio: ciò che manca è stato venduto
     else:
         dati = leggi_fineco(file, nome_file)
         dati["istituto"] = "Fineco"
+        dati["completo"] = True
     dati["voci"] = [_normalizza(v) for v in dati["voci"]]
     return dati
 
@@ -425,6 +427,27 @@ def completa_quote(istituto: str, voci: list[tuple]) -> tuple[list[tuple], list[
     return nuove, completati
 
 
+def _chiave_prodotto(dettaglio) -> str:
+    """Nome del prodotto senza numeri di polizza, comparti, note: per riconoscerlo tra un aggiornamento e l'altro
+    (es. «7S09C CLIENT (n. 71236081) · premi versati …» e «Generali 7S09C CLIENT (premi versati)»)."""
+    d = str(dettaglio or "").split(" · ")[0]
+    d = re.sub(r"\(.*?\)", " ", d)
+    d = re.sub(r"\bgenerali\b", " ", d, flags=re.I)
+    return " ".join(d.lower().split())
+
+
+def mantieni_precedenti(istituto: str, voci: list[tuple]) -> tuple[list[tuple], list[str]]:
+    """Aggiunge alle voci lette dai file quelle dell'ultimo aggiornamento che i file non contengono (un estratto
+    non caricato non deve far sparire il prodotto). Ritorna le voci complete e i nomi di quelle mantenute."""
+    nuove = {(v[0], _chiave_prodotto(v[1])) for v in voci}
+    tenute, nomi = [], []
+    for v in voci_ultima_fotografia(istituto):
+        if (v[0], _chiave_prodotto(v[1])) not in nuove:
+            tenute.append(v)
+            nomi.append(v[1] or v[0])
+    return voci + tenute, nomi
+
+
 def leggi_files_patrimonio(files) -> dict:
     """Più file dello stesso istituto (es. K&H: conto EUR + conto HUF + titoli) diventano un solo aggiornamento."""
     letti = [leggi_file_patrimonio(f, f.name) for f in files]
@@ -434,7 +457,7 @@ def leggi_files_patrimonio(files) -> dict:
                          "): caricali uno alla volta.")
     unito = {"data": max(x["data"] for x in letti), "voci": [v for x in letti for v in x["voci"]],
              "totale_banca": letti[0]["totale_banca"] if len(letti) == 1 else None,
-             "istituto": letti[0]["istituto"],
+             "istituto": letti[0]["istituto"], "completo": any(x.get("completo") for x in letti),
              "avviso": " ".join(x["avviso"] for x in letti if x.get("avviso")) or None}
     date_diverse = sorted({x["data"] for x in letti})
     if len(date_diverse) > 1:
@@ -762,6 +785,13 @@ def _aggiorna() -> None:
                 st.info(f"I file sono di **{letto['istituto']}**: i valori verranno salvati per questo istituto.")
             nome = letto["istituto"]
             letto["voci"], completati = completa_quote(nome, letto["voci"])
+            if not letto.get("completo"):
+                letto["voci"], tenute = mantieni_precedenti(nome, letto["voci"])
+                if tenute:
+                    st.info("Ho mantenuto dall'ultimo aggiornamento i prodotti per cui non hai caricato un "
+                            "documento: **" + "**, **".join(tenute) + "**. Restano con il valore precedente "
+                            "finché non carichi il loro estratto; se un prodotto non lo hai più, elimina la riga "
+                            "nella tabella prima di salvare.")
             if completati:
                 st.info("Quote riprese dall'aggiornamento precedente (valore quota ricalcolato dal controvalore) "
                         "per: " + ", ".join(completati) + ". Se nel frattempo hai versato, correggi le quote "
@@ -1006,7 +1036,7 @@ def _importa_storico() -> None:
         attivi = set(letto["date"][date_[0]])
         scelte = st.multiselect("Date da importare", date_, default=date_[:1],
                                 format_func=lambda d: d.strftime("%d/%m/%Y"), key=f"pp_xs_d_{v}")
-        righe = []
+        righe, originali = [], []
         for d in scelte:
             for ist, voci in letto["date"][d].items():
                 if ist not in attivi:
@@ -1015,19 +1045,28 @@ def _importa_storico() -> None:
                     valore = voce[2] / letto["cambi"][d].get(voce[3], 1) if voce[3] != "EUR" else voce[2]
                     righe.append({"Data": d.strftime("%d/%m/%Y"), "Istituto": ist, "Voce": voce[0],
                                   "Dettaglio": voce[1], "Valore €": round(valore, 2)})
+                    originali.append((d, ist, voce))
         if not righe:
             return
-        tab = pd.DataFrame(righe)
-        st.dataframe(tab.style.format({"Valore €": _euro}), hide_index=True, width="stretch")
+        st.caption("Puoi correggere i valori direttamente qui (es. il valore di riscatto di una polizza al posto "
+                   "dei premi versati) prima di importare.")
+        tab = st.data_editor(pd.DataFrame(righe), hide_index=True, width="stretch", key=f"pp_xs_tab_{v}",
+                             disabled=["Data", "Istituto", "Voce", "Dettaglio"],
+                             column_config={"Valore €": st.column_config.NumberColumn("Valore €", format="localized",
+                                                                                      step=0.01)})
         st.caption("Totale: " + " · ".join(f"{d} **{_euro(g['Valore €'].sum())}** (liquidità "
                                          f"{_euro(g[g['Voce'] == 'Liquidità']['Valore €'].sum())})"
                                          for d, g in tab.groupby("Data", sort=False)))
         if st.button(f"⬆️ Importa {len(tab)} valori", type="primary"):
             db.backup(f"prima_storico_patrimonio_{datetime.now():%Y%m%d_%H%M}.db")
-            for d in scelte:
-                for ist, voci in letto["date"][d].items():
-                    if ist in attivi:
-                        salva_fotografia(ist, d, voci, "Excel storico", cambi_manuali=letto["cambi"][d])
+            per_foto: dict = {}
+            for (d, ist, voce), (_, r), orig in zip(originali, tab.iterrows(), righe):
+                if abs(float(r["Valore €"] or 0) - orig["Valore €"]) > 0.005:   # corretto a mano: in euro
+                    dett = re.sub(r"\s*\(premi versati\)", "", voce[1] or "")
+                    voce = (voce[0], dett, float(r["Valore €"] or 0), "EUR")
+                per_foto.setdefault((d, ist), []).append(voce)
+            for (d, ist), voci in per_foto.items():
+                salva_fotografia(ist, d, voci, "Excel storico", cambi_manuali=letto["cambi"][d])
             st.session_state["pp_xs_v"] = v + 1
             st.success("Valori importati.")
             st.rerun()
