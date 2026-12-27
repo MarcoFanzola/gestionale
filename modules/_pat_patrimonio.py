@@ -1048,11 +1048,13 @@ def _importa_storico() -> None:
                     originali.append((d, ist, voce))
         if not righe:
             return
-        st.caption("Puoi correggere i valori direttamente qui (es. il valore di riscatto di una polizza al posto "
-                   "dei premi versati) prima di importare.")
+        st.caption("Puoi correggere qui il **tipo** (es. un saldo che il file chiama «Certificati» ma è liquidità) "
+                   "e il **valore** (es. il riscatto di una polizza al posto dei premi versati) prima di importare.")
         tab = st.data_editor(pd.DataFrame(righe), hide_index=True, width="stretch", key=f"pp_xs_tab_{v}",
-                             disabled=["Data", "Istituto", "Voce", "Dettaglio"],
-                             column_config={"Valore €": st.column_config.NumberColumn("Valore €", format="localized",
+                             disabled=["Data", "Istituto", "Dettaglio"],
+                             column_config={"Voce": st.column_config.SelectboxColumn("Tipo", options=VOCI,
+                                                                                     required=True),
+                                            "Valore €": st.column_config.NumberColumn("Valore €", format="localized",
                                                                                       step=0.01)})
         st.caption("Totale: " + " · ".join(f"{d} **{_euro(g['Valore €'].sum())}** (liquidità "
                                          f"{_euro(g[g['Voce'] == 'Liquidità']['Valore €'].sum())})"
@@ -1064,6 +1066,8 @@ def _importa_storico() -> None:
                 if abs(float(r["Valore €"] or 0) - orig["Valore €"]) > 0.005:   # corretto a mano: in euro
                     dett = re.sub(r"\s*\(premi versati\)", "", voce[1] or "")
                     voce = (voce[0], dett, float(r["Valore €"] or 0), "EUR")
+                if r["Voce"] != orig["Voce"]:
+                    voce = (r["Voce"],) + tuple(voce[1:])
                 per_foto.setdefault((d, ist), []).append(voce)
             for (d, ist), voci in per_foto.items():
                 salva_fotografia(ist, d, voci, "Excel storico", cambi_manuali=letto["cambi"][d])
