@@ -40,7 +40,7 @@ from . import _vini_valori as vm
 MODULE_INFO = {
     "titolo": "Cantina Vini",
     "icona": "🍷",
-    "ordine": 10,
+    "ordine": 90,
     "categorie_documenti": ["Vini - fatture e schede"],
 }
 

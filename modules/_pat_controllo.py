@@ -118,6 +118,9 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
         benef = _beneficiario(completa)
         if benef and banche._e_titolare(benef):
             m.escluso = "Giroconto verso un tuo altro conto"
+        elif regole.categoria_assicurativa(f"{benef or ''} {completa}"):
+            m.descrizione = f"{(benef or 'BONIFICO').upper()} - PREMIO ASSICURATIVO"
+            m.categoria = regole.categoria_assicurativa(f"{benef or ''} {completa}")
         elif regole.e_investimento(completa):
             m.descrizione, m.categoria = f"{(benef or 'BONIFICO').upper()} - INVESTIMENTO", "Investimenti"
         else:
@@ -133,8 +136,9 @@ def _classifica_conto(m: MovBanca, tipo: str, completa: str) -> None:
         m.descrizione, m.categoria = f"{tipo} - {completa[:45]}".upper(), "Investimenti"
     elif t.startswith("commiss") or t.startswith("canone"):
         m.descrizione, m.categoria = (completa or tipo).upper()[:70], "Commissioni bancarie"
-    elif "assicurazione" in t:
-        m.descrizione, m.categoria = f"{tipo} - {completa[:40]}".upper(), "Assicurazioni"
+    elif "assicurazione" in t or regole.categoria_assicurativa(f"{tipo} {completa}"):
+        m.descrizione = f"{tipo} - {completa[:40]}".upper()
+        m.categoria = regole.categoria_assicurativa(f"{tipo} {completa}") or "Assicurazioni"
     elif "sepa direct debit" in t:
         creditore = re.split(r"\s+Addeb", completa, maxsplit=1)[0]
         m.descrizione = re.sub(r"\s+(S\.a\.r\.l\.|et Cie|S\.C\.A).*$", "", creditore, flags=re.I).upper()[:60]
@@ -416,14 +420,16 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
 
     def tipi_ammessi(m: MovBanca) -> set:
         """Un investimento si abbina solo a un investimento, una tassa a una tassa, ecc."""
-        fissi = {"Investimenti": {"Investimento"}, "Disinvestimenti": {"Giroconto"}, "Tasse e imposte": {"Tasse"},
-                 "Rendite finanziarie": {"Entrata", "Tasse"}, "Stipendio": {"Entrata"}}
+        fissi = {"Investimenti": {"Investimento", "Assicurazione"}, "Disinvestimenti": {"Giroconto"},
+                 "Tasse e imposte": {"Tasse"}, "Rendite finanziarie": {"Entrata", "Tasse"}, "Stipendio": {"Entrata"},
+                 "Polizze vita e previdenza": {"Assicurazione", "Investimento"},
+                 "Assicurazioni": {"Assicurazione", "Spesa corrente"}}
         if m.categoria in fissi:
             return fissi[m.categoria]
         if m.importo < 0:
             # denaro ricevuto: entrata, oppure riduzione di una spesa (sconti, rimborsi del fondo sanitario)
-            return {"Entrata", "Giroconto", "Spesa corrente", "Tasse"}
-        return {"Spesa corrente", "Tasse"}
+            return {"Entrata", "Giroconto", "Spesa corrente", "Tasse", "Assicurazione"}
+        return {"Spesa corrente", "Tasse", "Assicurazione"}
 
     def migliore(m: MovBanca, tolleranza: float, giorni: int):
         cand = a.loc[list(liberi)]
@@ -449,10 +455,24 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
         else:
             liberi.discard(k)
             abbinati.append((m, a.loc[k]))
+    def in_valuta(m: MovBanca):
+        """Spesa registrata a mano in un'altra valuta (convertita al cambio BCE): l'addebito effettivo in euro
+        può differire di qualche punto per il cambio della banca e le commissioni."""
+        if "valuta" not in a.columns or m.importo <= 0:
+            return None
+        cand = a.loc[list(liberi)]
+        cand = cand[cand["valuta"].notna() & (cand["valuta"] != "EUR") & (cand["netto"] > 0)]
+        cand = cand[cand["tipo"].isin(tipi_ammessi(m)) & cand["metodo"].isin(m.metodi_match)]
+        cand = cand[(cand["netto"] - m.importo).abs() <= max(1.0, m.importo * 0.06)]
+        cand = cand[cand["giorno"].map(lambda d: abs((d - m.data).days) <= 5)]
+        if cand.empty:
+            return None
+        return (cand["giorno"].map(lambda d: abs((d - m.data).days)) + (cand["netto"] - m.importo).abs()).idxmin()
+
     mancanti = []
     for m in restanti:                                         # 2° giro: piccole differenze (cambi, commissioni)
-        k = None
-        if m.importo > 10 and (m.categoria in (None, "Contanti")):
+        k = in_valuta(m)
+        if k is None and m.importo > 10 and (m.categoria in (None, "Contanti")):
             k = migliore(m, max(0.6, m.importo * 0.03), 3)
             if k is not None and (a.at[k, "metodo"] not in m.metodi_match or a.at[k, "netto"] <= 0):
                 k = None

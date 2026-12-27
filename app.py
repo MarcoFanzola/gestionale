@@ -57,6 +57,8 @@ st.set_page_config(
 )
 
 PAGINA_INBOX = "__inbox__"
+PAGINA_HOME = "__home__"
+ORDINE_INBOX = 50   # nel menu e nella pagina iniziale: prima della Cantina Vini
 
 # Versione online: accesso con Google riservato alle email autorizzate (sul PC non fa nulla)
 accesso.richiedi_accesso(_ICONA)
@@ -191,9 +193,13 @@ with st.sidebar:
     st.markdown("## Gestionale personale")
     n_inbox = inbox.conta_file()
 
-    opzioni = [m["id"] for m, _ in moduli if not m.get("nascosto")] + [PAGINA_INBOX]
+    voci_menu = sorted([(m["ordine"], m["id"]) for m, _ in moduli if not m.get("nascosto")]
+                       + [(ORDINE_INBOX, PAGINA_INBOX)])
+    opzioni = [PAGINA_HOME] + [pid for _, pid in voci_menu]
 
     def etichetta(pid: str) -> str:
+        if pid == PAGINA_HOME:
+            return "🏠 Home"
         if pid == PAGINA_INBOX:
             return f"📥 Inbox da mobile ({n_inbox})" if n_inbox else "📥 Inbox da mobile"
         m = per_id[pid][0]
@@ -252,9 +258,69 @@ with st.sidebar:
             threading.Timer(1.5, os._exit, args=(0,)).start()
 
 # --------------------------------------------------------------------------
+# Pagina iniziale: le sezioni come riquadri (tile)
+# --------------------------------------------------------------------------
+def _vai(pid: str) -> None:
+    st.session_state["pagina"] = pid
+
+
+def pagina_iniziale() -> None:
+    st.html("""<style>
+      .home-titolo { font-size: 1.7rem; font-weight: 600; margin: .2rem 0 .1rem 0; color: #1b2440; }
+      .home-sotto { color: #6b6b6b; margin-bottom: 1.2rem; }
+      div[class*="st-key-tile_"] button {
+        width: 11.5rem; height: 11.5rem; border-radius: 1.4rem; padding: 1rem .8rem;
+        background: linear-gradient(160deg, #ffffff 0%, #f6f1f3 100%);
+        border: 1px solid rgba(123,30,58,.16); box-shadow: 0 2px 6px rgba(27,36,64,.07);
+        transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
+      div[class*="st-key-tile_"] button:hover { transform: translateY(-2px); border-color: rgba(123,30,58,.45);
+        box-shadow: 0 8px 18px rgba(27,36,64,.12); color: inherit; }
+      div[class*="st-key-tile_"] button > div { width: 100%; }
+      div[class*="st-key-tile_"] button span[data-has-shortcut] { display: flex; flex-direction: column;
+        align-items: center; justify-content: center; gap: .75rem; width: 100%; white-space: normal; }
+      div[class*="st-key-tile_"] button .stMarkdownEllipsis, div[class*="st-key-tile_"] button p {
+        white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+        display: block !important; -webkit-line-clamp: unset !important; }
+      div[class*="st-key-tile_"] button span[data-has-shortcut] > span:first-child {
+        height: auto !important; width: auto !important; margin: 0 !important; display: flex !important;
+        line-height: 1.1 !important; overflow: visible !important; }
+      .st-key-tiles { flex-direction: row !important; flex-wrap: wrap !important; }
+      div[class*="st-key-tile_"] button p { font-size: 1.02rem; font-weight: 600; line-height: 1.25;
+        text-align: center; color: #1b2440; }
+      div[class*="st-key-tile_"] button [data-testid="stIconEmoji"],
+      div[class*="st-key-tile_"] button span[role="img"] { font-size: 3.1rem !important; line-height: 1; }
+      @media (max-width: 640px) {
+        .st-key-tiles { gap: .8rem !important; }
+        div[class*="st-key-tile_"] { width: auto !important; flex: 0 0 auto !important; }
+        div[class*="st-key-tile_"] button { width: calc(50vw - 1.9rem); height: calc(50vw - 1.9rem);
+          min-width: 8.5rem; min-height: 8.5rem; border-radius: 1.2rem; padding: .7rem .5rem; }
+        div[class*="st-key-tile_"] button p { font-size: .92rem; }
+        div[class*="st-key-tile_"] button [data-testid="stIconEmoji"],
+        div[class*="st-key-tile_"] button span[role="img"] { font-size: 2.5rem !important; }
+        .home-titolo { font-size: 1.4rem; }
+      }
+    </style>""")
+    st.html('<div class="home-titolo">Gestionale personale</div>'
+            '<div class="home-sotto">Scegli la sezione</div>')
+    with st.container(horizontal=True, gap="medium", key="tiles"):
+        for pid in opzioni[1:]:
+            if pid == PAGINA_INBOX:
+                icona, titolo = "📥", "Inbox da mobile" + (f" ({n_inbox})" if n_inbox else "")
+            else:
+                m = per_id[pid][0]
+                icona, titolo = m["icona"], m["titolo"]
+            st.button(titolo, icon=icona, key=f"tile_{pid}", on_click=_vai, args=(pid,))
+
+
+# --------------------------------------------------------------------------
 # Pagina selezionata
 # --------------------------------------------------------------------------
-if pagina == PAGINA_INBOX:
+if pagina != PAGINA_HOME:
+    st.button("Home", icon=":material/home:", type="tertiary", key="torna_home", on_click=_vai,
+              args=(PAGINA_HOME,), help="Torna alla pagina iniziale con tutte le sezioni")
+if pagina == PAGINA_HOME:
+    pagina_iniziale()
+elif pagina == PAGINA_INBOX:
     inbox.render(moduli)
 else:
     meta, mod = per_id[pagina]

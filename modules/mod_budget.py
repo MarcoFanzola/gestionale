@@ -3,6 +3,7 @@ patrimonio per istituto ed estratti conto)."""
 from __future__ import annotations
 
 import io
+import re
 from collections import Counter
 from datetime import date, datetime
 
@@ -14,19 +15,21 @@ import database as db
 from modules import _pat_banche as banche
 from modules import _pat_controllo as controllo
 from modules import _pat_fasi as fasi
+from modules import _pat_ricevute as ricevute
 from modules import _pat_patrimonio as patrimonio
 from modules import _pat_regole as regole
 
 MODULE_INFO = {
     "titolo": "Gestione Patrimoniale e Spese",
     "icona": "💼",
-    "ordine": 30,
+    "ordine": 10,
     "categorie_documenti": ["Estratti conto", "Investimenti", "Ricevute e scontrini"],
 }
 
 USCITA, ENTRATA = "➖ Uscita", "➕ Entrata"
-TIPI = ["Spesa corrente", "Tasse", "Investimento", "Entrata", "Giroconto"]
-TIPI_USCITA = ["Spesa corrente", "Tasse", "Investimento", "Giroconto"]
+VALUTE_SPESA = ["EUR", "HUF", "USD", "GBP", "CHF", "CZK", "PLN", "DKK", "SEK", "NOK", "TRY", "JPY", "AUD", "CAD"]
+TIPI = ["Spesa corrente", "Tasse", "Assicurazione", "Investimento", "Entrata", "Giroconto"]
+TIPI_USCITA = ["Spesa corrente", "Tasse", "Assicurazione", "Investimento", "Giroconto"]
 MESI = ["Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno", "Luglio", "Agosto",
         "Settembre", "Ottobre", "Novembre", "Dicembre"]
 
@@ -42,11 +45,14 @@ CATEGORIE_INIZIALI = [  # nome, tipo, icona
     ("Abbonamenti e digitale", "Spesa corrente", "📺"),
     ("Vino e cantina", "Spesa corrente", "🍷"),
     ("Regali e donazioni", "Spesa corrente", "🎁"),
-    ("Assicurazioni", "Spesa corrente", "🛡️"),
+
     ("Contanti", "Spesa corrente", "💵"),
     ("Commissioni bancarie", "Tasse", "🏦"),   # addebiti bancari: con le tasse, non tra le spese correnti
     ("Altro", "Spesa corrente", "📦"),
     ("Tasse e imposte", "Tasse", "🏛️"),
+    # premi assicurativi: né spese correnti, né tasse, né investimenti
+    ("Assicurazioni", "Assicurazione", "🛡️"),                # protezione: LTC, viaggio, sport, auto, casa
+    ("Polizze vita e previdenza", "Assicurazione", "☂️"),   # polizze vita/risparmio, PIP in forma assicurativa
     ("Investimenti", "Investimento", "📈"),
     ("Stipendio", "Entrata", "💼"),
     ("Rimborsi", "Entrata", "↩️"),
@@ -93,6 +99,17 @@ CREATE TABLE IF NOT EXISTS pat_movimenti (
     creato        TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_pat_mov_data ON pat_movimenti(data);
+-- rimborsi collegati a una spesa (FASI, amici che ti restituiscono la loro parte…): la spesa resta registrata
+-- per intero, il rimborso la riduce e nelle analisi conta nel mese della spesa
+CREATE TABLE IF NOT EXISTS pat_rimborsi (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    rimborso_id  INTEGER NOT NULL,
+    spesa_id     INTEGER NOT NULL,
+    importo      REAL NOT NULL,          -- parte del rimborso che riduce questa spesa (positiva)
+    origine      TEXT DEFAULT 'manuale',
+    creato       TEXT DEFAULT (datetime('now','localtime')),
+    UNIQUE (rimborso_id, spesa_id)
+);
 -- coppie che hai confermato NON essere doppioni
 CREATE TABLE IF NOT EXISTS pat_non_doppioni (
     id_a  INTEGER NOT NULL,
@@ -117,12 +134,43 @@ def init_db(conn):
     if "confermato" not in colonne:
         # controlli che hai già verificato per questo movimento (es. "inv", "disinv"): non vengono più proposti
         conn.execute("ALTER TABLE pat_movimenti ADD COLUMN confermato TEXT")
+    for nome, tipo in (("valuta", "TEXT"), ("importo_valuta", "REAL")):
+        if nome not in colonne:   # spese pagate in un'altra valuta: importo originale (l'importo resta in €)
+            conn.execute(f"ALTER TABLE pat_movimenti ADD COLUMN {nome} {tipo}")
+
+
+def _migrazione_assicurazioni() -> None:
+    """v3: i premi assicurativi diventano un tipo a sé (non spese correnti, non investimenti)."""
+    db.esegui("UPDATE pat_categorie SET tipo='Assicurazione' WHERE nome IN ('Assicurazioni', ?)",
+              (regole.CAT_POLIZZE_VITA,))
+    if db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='pat_assicurazioni_v1'") is not None:
+        return
+    righe = db.leggi("""SELECT m.id, m.descrizione, m.importo, c.nome AS categoria, c.tipo
+                        FROM pat_movimenti m JOIN pat_categorie c ON c.id = m.categoria_id
+                        WHERE c.tipo IN ('Investimento', 'Spesa corrente', 'Assicurazione')""")
+    cid = _ids("pat_categorie")
+    modifiche = []
+    for r in righe:
+        nuova = regole.categoria_assicurativa(r["descrizione"])
+        if nuova and nuova != r["categoria"] and nuova in cid:
+            modifiche.append((cid[nuova], r["id"]))
+    if modifiche:
+        db.backup(f"prima_assicurazioni_{datetime.now():%Y%m%d_%H%M}.db")
+        with db.connessione() as conn:
+            conn.executemany("UPDATE pat_movimenti SET categoria_id=? WHERE id=?", modifiche)
+    db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('pat_assicurazioni_v1', ?)",
+              (f"{len(modifiche)} movimenti ricategorizzati il {date.today():%d/%m/%Y}",))
 
 
 def _migrazioni() -> None:
     """Modifiche una tantum ai dati già registrati (con copia di sicurezza prima)."""
     # v2: le commissioni bancarie sono addebiti, non spese correnti
     db.esegui("UPDATE pat_categorie SET tipo='Tasse' WHERE nome='Commissioni bancarie' AND tipo!='Tasse'")
+    _migrazione_assicurazioni()
+    # v4: i rimborsi FASI già applicati diventano rimborsi collegati alle spese
+    db.esegui("""INSERT OR IGNORE INTO pat_rimborsi (rimborso_id, spesa_id, importo, origine)
+                 SELECT rimborso_id, spesa_id, SUM(liquidato), 'FASI' FROM pat_fasi
+                 WHERE spesa_id IS NOT NULL AND rimborso_id IS NOT NULL GROUP BY rimborso_id, spesa_id""")
     fatto = db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='pat_rettifiche_v1'")
     if fatto is not None:
         return
@@ -193,6 +241,8 @@ def suggerisci_categoria(descrizione: str) -> str | None:
     chiave = esercente(descrizione)
     if not chiave:
         return None
+    if cat := regole.categoria_assicurativa(descrizione):
+        return cat
     if regole.e_investimento(descrizione):
         return "Investimenti"
     # prova con l'esercente intero, poi togliendo una parola alla volta dalla fine
@@ -212,7 +262,7 @@ def suggerisci_categoria(descrizione: str) -> str | None:
 
 def movimenti_df() -> pd.DataFrame:
     df = db.leggi_df("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria, c.tipo,
-                               me.nome AS metodo, m.note, m.origine, m.confermato
+                               me.nome AS metodo, m.note, m.origine, m.confermato, m.valuta, m.importo_valuta
                         FROM pat_movimenti m
                         LEFT JOIN pat_categorie c ON c.id=m.categoria_id
                         LEFT JOIN pat_metodi me ON me.id=m.metodo_id
@@ -222,6 +272,48 @@ def movimenti_df() -> pd.DataFrame:
     df["mese"] = df["data"].dt.month
     df["tipo"] = df["tipo"].fillna("Spesa corrente")
     return df
+
+
+def per_competenza(df: pd.DataFrame) -> pd.DataFrame:
+    """Vista per le analisi: un rimborso collegato a una spesa conta nel mese della spesa e la riduce.
+    Ogni rimborso viene diviso tra le spese a cui è collegato (righe con 'collegato_a' = id della spesa);
+    l'eventuale parte non collegata resta alla sua data."""
+    d = df.copy()
+    d["collegato_a"] = pd.NA
+    if d.empty:
+        return d
+    link = db.leggi_df("SELECT rimborso_id, spesa_id, importo FROM pat_rimborsi")
+    if link.empty:
+        return d
+    per_id = d.set_index("id")
+    nuove, via = [], set()
+    for rid, gruppo in link.groupby("rimborso_id"):
+        if rid not in per_id.index:
+            continue
+        r = per_id.loc[rid]
+        segno = -1 if r["importo"] < 0 or r["tipo"] != "Entrata" else 1
+        resto = abs(r["importo"])
+        for _, l in gruppo.iterrows():
+            if l["spesa_id"] not in per_id.index:
+                continue
+            spesa = per_id.loc[l["spesa_id"]]
+            x = r.copy()
+            x["importo"] = -abs(l["importo"])
+            x["categoria"], x["tipo"] = spesa["categoria"], spesa["tipo"]
+            x["data"], x["anno"], x["mese"] = spesa["data"], spesa["anno"], spesa["mese"]
+            x["collegato_a"] = l["spesa_id"]
+            nuove.append(x.rename(rid))
+            resto -= abs(l["importo"])
+        via.add(rid)
+        if resto > 0.01:
+            x = r.copy()
+            x["importo"] = resto * (-1 if r["tipo"] != "Entrata" else 1)
+            nuove.append(x.rename(rid))
+    if not via:
+        return d
+    agg = pd.DataFrame(nuove).reset_index().rename(columns={"index": "id"})
+    return pd.concat([d[~d["id"].isin(via)], agg], ignore_index=True).sort_values(
+        ["data", "id"], ascending=False, ignore_index=True)
 
 
 def _mappa_tipi() -> dict:
@@ -316,9 +408,9 @@ def _kpi(df: pd.DataFrame) -> None:
                 help="Spese correnti + tasse e addebiti del mese in corso")
     c[1].metric(f"📅 Spese {oggi.year}", _euro0(anno["importo"].sum()),
                 help="Spese correnti + tasse e addebiti dall'inizio dell'anno")
-    c[2].metric("📊 Media spese correnti", _euro0(media_c), delta(media_c, prec_c), delta_color="inverse",
+    c[2].metric("📊 Media correnti", _euro0(media_c), delta(media_c, prec_c), delta_color="inverse",
                 help=aiuto_media + ". Solo spese correnti: senza tasse, F24 e addebiti bancari.")
-    c[3].metric("📊 Media + tasse/addebiti", _euro0(media_t), delta(media_t, prec_t), delta_color="inverse",
+    c[3].metric("📊 Media con tasse", _euro0(media_t), delta(media_t, prec_t), delta_color="inverse",
                 help=aiuto_media + ". Spese correnti + tasse (F24, bolli) + addebiti bancari.")
     c[4].metric(f"💰 Entrate {oggi.year}", _euro0(entrate))
 
@@ -351,8 +443,23 @@ def sezione_nuovo() -> None:
                   on_change=_al_cambio_descrizione, args=(v,),
                   help="Come nel tuo file: esercente, poi ' - ' e il dettaglio. "
                        "Premi Invio: la categoria viene proposta da sola in base alle spese passate.")
-    c3, c4, c5 = st.columns([1, 1.4, 1.6])
-    importo = c3.number_input("Importo €", min_value=0.0, step=1.0, format="%.2f", key=f"pm_imp_{v}")
+    cv, c3, c4, c5 = st.columns([0.7, 1, 1.4, 1.6])
+    valuta = cv.selectbox("Valuta", VALUTE_SPESA, key=f"pm_val_{v}",
+                          help="Per una spesa pagata in un'altra valuta: scrivi l'importo in quella valuta, "
+                               "l'app lo converte in euro al cambio BCE del giorno. Quando caricherai "
+                               "l'estratto conto, l'importo in euro verrà allineato a quello addebitato.")
+    importo_val = c3.number_input(f"Importo {valuta}", min_value=0.0, step=1.0, format="%.2f", key=f"pm_imp_{v}")
+    cambio = None
+    if valuta == "EUR":
+        importo = importo_val
+    else:
+        cambio = patrimonio.tasso_del_giorno(valuta, data_mov)
+        importo = round(importo_val / cambio, 2) if cambio else 0.0
+        if cambio:
+            tasso_it = f"{cambio:,.4f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            c3.caption(f"= **{_euro(importo)}** · 1 € = {tasso_it} {valuta} (BCE)")
+        else:
+            c3.caption(f"⚠️ Cambio EUR/{valuta} non disponibile")
     opz_metodi = [m["nome"] for m in metodi]
     metodo = c4.selectbox("Metodo di pagamento", opz_metodi, key=f"pm_met_{v}")
     filtrate = [c for c in cats if (c["tipo"] == "Entrata") == (verso == ENTRATA)]
@@ -385,10 +492,16 @@ def sezione_nuovo() -> None:
             st.warning(f"⚠️ C'è già un movimento dello stesso importo pochi giorni prima/dopo: **{doppio}**. "
                        "Se è un'altra spesa, premi di nuovo **💾 Salva movimento**.")
         else:
-            db.esegui("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id, metodo_id, note)
-                         VALUES (?,?,?,?,?,?)""",
+            nota = note.strip()
+            if valuta != "EUR":
+                nota = (f"Pagati {importo_val:,.2f} {valuta} (cambio BCE {cambio:,.4f})".replace(",", "X")
+                        .replace(".", ",").replace("X", ".") + (f" · {nota}" if nota else ""))
+            db.esegui("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id, metodo_id, note,
+                                                    valuta, importo_valuta)
+                         VALUES (?,?,?,?,?,?,?,?)""",
                       (data_mov.isoformat(), desc.upper(), round(importo, 2), cat["id"],
-                       _ids("pat_metodi").get(metodo), note.strip() or None))
+                       _ids("pat_metodi").get(metodo), nota or None,
+                       None if valuta == "EUR" else valuta, None if valuta == "EUR" else round(importo_val, 2)))
             _flash(f"Salvato: {desc.upper()} · {_euro(importo)}")
             st.session_state["pm_versione"] = v + 1
             st.rerun()
@@ -412,7 +525,7 @@ def sezione_nuovo() -> None:
 # Sezione: spese mensili
 # ==========================================================================
 FILTRI_MESE = {"Tutti": None, "🧾 Spese correnti": ["Spesa corrente"], "🏛️ Tasse e addebiti": ["Tasse"],
-               "📈 Investimenti": ["Investimento"], "💰 Entrate": ["Entrata"], "🔁 Giroconti": ["Giroconto"]}
+               "🛡️ Assicurazioni": ["Assicurazione"], "📈 Investimenti": ["Investimento"], "💰 Entrate": ["Entrata"], "🔁 Giroconti": ["Giroconto"]}
 
 
 def sezione_mese(df: pd.DataFrame) -> None:
@@ -429,12 +542,14 @@ def sezione_mese(df: pd.DataFrame) -> None:
     anno, mese = periodi[etichette.index(scelta)]
     d = df[(df["anno"] == anno) & (df["mese"] == mese)]
     tot = {t: d[d["tipo"] == t]["importo"].sum() for t in TIPI}
-    uscite = tot["Spesa corrente"] + tot["Tasse"] + tot["Investimento"]
-    c = st.columns(4)
+    uscite = tot["Spesa corrente"] + tot["Tasse"] + tot["Assicurazione"] + tot["Investimento"]
+    c = st.columns(5)
     c[0].metric("🧾 Spese correnti", _euro(tot["Spesa corrente"]))
     c[1].metric("🏛️ Tasse e addebiti", _euro(tot["Tasse"]), help="F24, bolli, imposte e addebiti bancari (canoni, commissioni)")
-    c[2].metric("📈 Investimenti", _euro(tot["Investimento"]))
-    c[3].metric("Σ Totale uscite", _euro(uscite), help="Spese correnti + tasse + investimenti")
+    c[2].metric("🛡️ Assicurazioni", _euro(tot["Assicurazione"]),
+                help="Premi di polizze vita e previdenza (es. Generali, P-Plan) e di coperture assicurative")
+    c[3].metric("📈 Investimenti", _euro(tot["Investimento"]))
+    c[4].metric("Σ Totale uscite", _euro(uscite), help="Spese correnti + tasse e addebiti + assicurazioni + investimenti")
     extra = []
     if tot["Entrata"]:
         extra.append(f"💰 entrate **{_euro(tot['Entrata'])}**")
@@ -449,16 +564,40 @@ def sezione_mese(df: pd.DataFrame) -> None:
     filtro = st.segmented_control("Mostra", list(FILTRI_MESE), default="Tutti", key=f"psm_filtro",
                                   label_visibility="collapsed") or "Tutti"
     vista = d if FILTRI_MESE[filtro] is None else d[d["tipo"].isin(FILTRI_MESE[filtro])]
-    vista = vista.sort_values(["data", "id"], ascending=False)
+    # una riga per spesa con il solo costo residuo: i rimborsi collegati non compaiono a parte
+    rimb = d[d["collegato_a"].notna()].groupby("collegato_a")["importo"].sum()
+    vista = vista[vista["collegato_a"].isna()].sort_values(["data", "id"], ascending=False).copy()
+    vista["rimborsato"] = pd.to_numeric(vista["id"].map(lambda i: -rimb.get(i, 0.0) or None), errors="coerce")
+    vista["pagato"] = vista["importo"].where(vista["rimborsato"].notna())
+    vista["importo"] = vista["importo"] - vista["rimborsato"].fillna(0)
+    vista["descrizione"] = [("↩️ " if pd.notna(r) else "") + x for x, r in zip(vista["descrizione"], vista["rimborsato"])]
     st.markdown(f"**{len(vista)}** movimenti" + ("" if filtro == "Tutti" else
-                                                 f" · totale **{_euro(vista['importo'].sum())}**"))
-    tabella = vista[["data", "descrizione", "importo", "categoria", "metodo", "note"]].copy()
+                                                 f" · totale **{_euro(vista['importo'].sum())}**")
+                + (f" · ↩️ {int(vista['rimborsato'].notna().sum())} spese ridotte da rimborsi collegati"
+                   if vista["rimborsato"].notna().any() else ""))
+    tabella = vista[["data", "descrizione", "importo", "pagato", "rimborsato", "categoria", "metodo", "note"]].copy()
     tabella["note"] = tabella["note"].fillna("")
-    st.dataframe(tabella, hide_index=True, width="stretch", height=min(38 + 35 * len(tabella), 640),
-                 column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY", width="small"),
-                                "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
-                                "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01),
-                                "categoria": "Categoria", "metodo": "Metodo", "note": "Note"})
+    if tabella["rimborsato"].isna().all():
+        tabella = tabella.drop(columns=["pagato", "rimborsato"])
+    else:   # celle vuote (non "None") per le righe senza rimborsi
+        for k in ("pagato", "rimborsato"):
+            tabella[k] = tabella[k].map(lambda x: "" if pd.isna(x) else _euro(x).replace("€ ", ""))
+    evento = st.dataframe(
+        tabella, hide_index=True, width="stretch", height=min(38 + 35 * len(tabella), 640),
+        on_select="rerun", selection_mode="single-row", key=f"psm_tab_{anno}_{mese}_{filtro}",
+        column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY", width=100),
+                       "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                       "importo": st.column_config.NumberColumn("Importo €", format="localized", step=0.01,
+                                                                help="Per le spese rimborsate: costo residuo"),
+                       "pagato": st.column_config.TextColumn("Pagato €", width=90),
+                       "rimborsato": st.column_config.TextColumn("Rimborsato €", width=100),
+                       "categoria": "Categoria", "metodo": "Metodo", "note": "Note"})
+    st.caption("Seleziona una riga (casella a sinistra) per vederne il dettaglio o collegarle un rimborso.")
+    scelta_id = None
+    if evento and evento.selection.rows:
+        scelta_id = int(vista.iloc[evento.selection.rows[0]]["id"])
+        _dettaglio_rimborsi(scelta_id)
+    _collega_rimborso(scelta_id)
     if filtro in ("Tutti", "🧾 Spese correnti") and tot["Spesa corrente"]:
         per_cat = d[d["tipo"] == "Spesa corrente"].groupby("categoria")["importo"].sum().sort_values(ascending=False)
         with st.expander("Spese correnti del mese per categoria"):
@@ -467,6 +606,129 @@ def sezione_mese(df: pd.DataFrame) -> None:
                                            lambda x: f"{x:.1%}".replace(".", ",")).values}),
                          hide_index=True, width="stretch")
     st.caption("Per correggere un movimento usa la sezione 📋 Movimenti.")
+
+
+# ==========================================================================
+# Rimborsi collegati alle spese
+# ==========================================================================
+def _dettaglio_rimborsi(spesa_id: int) -> None:
+    spesa = db.leggi("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria, c.tipo FROM pat_movimenti m
+                        JOIN pat_categorie c ON c.id=m.categoria_id WHERE m.id=?""", (spesa_id,))
+    if not spesa:
+        return
+    spesa = spesa[0]
+    legami = db.leggi("""SELECT l.id AS lid, l.importo AS collegato, l.origine, m.data, m.descrizione, m.importo
+                         FROM pat_rimborsi l JOIN pat_movimenti m ON m.id = l.rimborso_id
+                         WHERE l.spesa_id=? ORDER BY m.data""", (spesa_id,))
+    if not legami:
+        if spesa["importo"] > 0 and spesa["tipo"] != "Entrata":
+            st.info(f"**{spesa['descrizione']}** · {_euro(spesa['importo'])}: nessun rimborso collegato. "
+                    "Puoi collegarne uno qui sotto (🔗).")
+        return
+    righe = [{"Data": pd.to_datetime(spesa["data"]).strftime("%d/%m/%Y"), "Movimento": f"🧾 {spesa['descrizione']}",
+              "Importo €": spesa["importo"], "Note": "spesa sostenuta"}]
+    for l in legami:
+        righe.append({"Data": pd.to_datetime(l["data"]).strftime("%d/%m/%Y"), "Movimento": f"↩️ {l['descrizione']}",
+                      "Importo €": -l["collegato"],
+                      "Note": ("rimborso FASI" if l["origine"] == "FASI" else "rimborso")
+                              + (f" (parte di {_euro(abs(l['importo']))})" if abs(abs(l["importo"]) - l["collegato"]) > 0.01
+                                 else "")})
+    residuo = spesa["importo"] - sum(l["collegato"] for l in legami)
+    righe.append({"Data": "", "Movimento": "= Costo residuo", "Importo €": residuo, "Note": ""})
+    st.markdown(f"##### ↩️ Dettaglio: {spesa['descrizione']}")
+    st.dataframe(pd.DataFrame(righe).style.format({"Importo €": _euro})
+                 .apply(lambda r: ["font-weight:700" if r["Movimento"].startswith("=") else "" for _ in r], axis=1),
+                 hide_index=True, width="stretch")
+    with st.popover("🔗 Scollega un rimborso"):
+        opz = {f"{pd.to_datetime(l['data']):%d/%m/%Y} {l['descrizione']} · {_euro(l['collegato'])}": l["lid"]
+               for l in legami}
+        quale = st.selectbox("Rimborso", list(opz), key=f"psm_scol_{spesa_id}")
+        if st.button("Scollega", key=f"psm_scol_ok_{spesa_id}"):
+            db.esegui("DELETE FROM pat_rimborsi WHERE id=?", (opz[quale],))
+            _flash("Rimborso scollegato: ora conta di nuovo nel suo mese.", "🔗")
+            st.rerun()
+
+
+def _residuo_spesa(spesa_id: int, importo: float) -> float:
+    gia = db.leggi_valore("SELECT COALESCE(SUM(importo),0) FROM pat_rimborsi WHERE spesa_id=?", (spesa_id,)) or 0
+    return round(importo - gia, 2)
+
+
+def _collega_rimborso(spesa_preselezionata: int | None) -> None:
+    with st.expander("🔗 Collega un rimborso a una spesa", expanded=spesa_preselezionata is not None):
+        st.caption("Per esempio un albergo pagato anche per gli amici: quando ti restituiscono la loro parte, "
+                   "collega il loro bonifico alla spesa. La spesa resta registrata per intero, il rimborso la riduce "
+                   "(anche se arriva in un altro mese) e nelle spese conta solo il **costo residuo**. Il rimborso "
+                   "non viene più contato tra le entrate.")
+        da = (date.today() - pd.Timedelta(days=400)).isoformat()
+        spese = db.leggi("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria, c.id AS cid
+                            FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
+                            WHERE c.tipo IN ('Spesa corrente','Tasse','Assicurazione') AND m.importo > 0 AND m.data >= ?
+                            ORDER BY m.data DESC""", (da,))
+        if not spese:
+            st.info("Nessuna spesa negli ultimi 12 mesi.")
+            return
+        etich_spese = {f"{pd.to_datetime(x['data']):%d/%m/%Y} · {x['descrizione']} · {_euro(x['importo'])}": x
+                       for x in spese}
+        chiavi = list(etich_spese)
+        indice = next((k for k, x in enumerate(spese) if x["id"] == spesa_preselezionata), None)
+        k_sp = st.selectbox("Spesa", chiavi, index=indice, placeholder="Scegli la spesa rimborsata…",
+                            key=f"psm_ls_{spesa_preselezionata}")
+        if not k_sp:
+            return
+        spesa = etich_spese[k_sp]
+        residuo = _residuo_spesa(spesa["id"], spesa["importo"])
+        st.caption(f"Costo residuo attuale: **{_euro(residuo)}**")
+        modo = st.segmented_control("Rimborso", ["Già registrato", "Registralo ora"], default="Già registrato",
+                                    key=f"psm_lm_{spesa['id']}", label_visibility="collapsed") or "Già registrato"
+        if modo == "Già registrato":
+            cand = db.leggi("""SELECT m.id, m.data, m.descrizione, m.importo, c.tipo,
+                                      ABS(m.importo) - COALESCE((SELECT SUM(l.importo) FROM pat_rimborsi l
+                                                                 WHERE l.rimborso_id=m.id), 0) AS libero
+                               FROM pat_movimenti m JOIN pat_categorie c ON c.id=m.categoria_id
+                               WHERE m.data >= ? AND ((c.tipo='Entrata' AND c.nome IN ('Rimborsi','Altre entrate')
+                                                       AND m.importo > 0)
+                                                      OR (c.tipo IN ('Spesa corrente','Tasse','Assicurazione')
+                                                          AND m.importo < 0))
+                               ORDER BY m.data DESC""", (spesa["data"][:10],))
+            cand = [x for x in cand if x["libero"] > 0.009]
+            if not cand:
+                st.info("Nessun rimborso libero registrato dopo la spesa. Se non è ancora nell'app scegli "
+                        "**Registralo ora** (quando caricherai l'estratto conto verrà riconosciuto).")
+                return
+            etich_r = {f"{pd.to_datetime(x['data']):%d/%m/%Y} · {x['descrizione']} · disponibili {_euro(x['libero'])}": x
+                       for x in cand}
+            k_r = st.selectbox("Rimborso ricevuto", list(etich_r), key=f"psm_lr_{spesa['id']}")
+            rimb = etich_r[k_r]
+            imp = st.number_input("Importo da collegare €", min_value=0.01, step=1.0, format="%.2f",
+                                  value=float(max(0.01, min(rimb["libero"], max(residuo, 0.01)))),
+                                  key=f"psm_li_{spesa['id']}_{rimb['id']}")
+            if st.button("🔗 Collega", type="primary", key=f"psm_lok_{spesa['id']}"):
+                with db.connessione() as conn:
+                    conn.execute("""INSERT INTO pat_rimborsi (rimborso_id, spesa_id, importo) VALUES (?,?,?)
+                                    ON CONFLICT (rimborso_id, spesa_id) DO UPDATE SET importo = excluded.importo""",
+                                 (rimb["id"], spesa["id"], round(imp, 2)))
+                _flash(f"Rimborso collegato: costo residuo {_euro(residuo - imp)}", "🔗")
+                st.rerun()
+        else:
+            c1, c2, c3 = st.columns([1, 2, 1])
+            data_r = c1.date_input("Data", value=date.today(), format="DD/MM/YYYY", key=f"psm_nd_{spesa['id']}")
+            desc_r = c2.text_input("Descrizione", placeholder="es. BONIFICO DA MARIO ROSSI - QUOTA HOTEL",
+                                   key=f"psm_nde_{spesa['id']}")
+            imp = c3.number_input("Importo €", min_value=0.0, step=1.0, format="%.2f", key=f"psm_ni_{spesa['id']}")
+            metodo = st.selectbox("Arrivato su", [m["nome"] for m in _metodi()], key=f"psm_nm_{spesa['id']}",
+                                  help="Il conto su cui è arrivato il rimborso (per riconoscerlo nell'estratto)")
+            if st.button("💾 Registra e collega", type="primary", key=f"psm_nok_{spesa['id']}",
+                         disabled=not (desc_r.strip() and imp > 0)):
+                with db.connessione() as conn:
+                    cur = conn.execute("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id,
+                                          metodo_id, note) VALUES (?,?,?,?,?,?)""",
+                                       (data_r.isoformat(), desc_r.strip().upper(), -round(imp, 2), spesa["cid"],
+                                        _ids("pat_metodi").get(metodo), f"Rimborso di: {spesa['descrizione']}"))
+                    conn.execute("INSERT INTO pat_rimborsi (rimborso_id, spesa_id, importo) VALUES (?,?,?)",
+                                 (cur.lastrowid, spesa["id"], round(imp, 2)))
+                _flash(f"Rimborso registrato e collegato: costo residuo {_euro(residuo - imp)}", "🔗")
+                st.rerun()
 
 
 # ==========================================================================
@@ -690,7 +952,7 @@ def _tabella_mesi(df: pd.DataFrame, anno: int) -> pd.DataFrame:
             continue
         tot = {t: x[x["tipo"] == t]["importo"].sum() for t in TIPI}
         righe.append({"Mese": MESI[m - 1], "Spese correnti": tot["Spesa corrente"], "Tasse e addebiti": tot["Tasse"],
-                      "Investimenti": tot["Investimento"], "Entrate": tot["Entrata"],
+                      "Assicurazioni": tot["Assicurazione"], "Investimenti": tot["Investimento"], "Entrate": tot["Entrata"],
                       "Risparmio": tot["Entrata"] - tot["Spesa corrente"] - tot["Tasse"]})
     t = pd.DataFrame(righe)
     if not t.empty:
@@ -709,8 +971,9 @@ def sezione_riepilogo(df: pd.DataFrame) -> None:
     t = _tabella_mesi(df, anno)
     if not (df[(df["anno"] == anno) & (df["tipo"] == "Entrata")]["importo"].sum()):
         t = t.drop(columns=["Entrate", "Risparmio"])
-    if "Investimenti" in t and not t["Investimenti"].sum():
-        t = t.drop(columns=["Investimenti"])
+    for k in ("Assicurazioni", "Investimenti"):
+        if k in t and not t[k].sum():
+            t = t.drop(columns=[k])
     st.dataframe(t.style.format({k: _euro for k in t.columns if k != "Mese"})
                  .apply(lambda r: ["font-weight:700" if r["Mese"] == "TOTALE" else "" for _ in r], axis=1),
                  hide_index=True, width="stretch", height=38 + 35 * len(t))
@@ -811,6 +1074,182 @@ def sezione_annue(df: pd.DataFrame) -> None:
                         scale=alt.Scale(range=["#7B1E3A", "#D9A5B3"]), legend=alt.Legend(orient="top")),
         tooltip=[alt.Tooltip("Anno:O"), alt.Tooltip("Media:N"), alt.Tooltip("Euro:Q", format=",.0f")])
     st.altair_chart(grafico.properties(height=280), width="stretch")
+
+
+# ==========================================================================
+# Sezione: spese dell'anno mese per mese
+# ==========================================================================
+def spese_mesi(df: pd.DataFrame, anno: int) -> pd.DataFrame:
+    """Come Spese annue, ma con i mesi di un anno; ogni mese confrontato con lo stesso mese dell'anno prima."""
+    oggi = date.today()
+    d = df[df["tipo"].isin(["Spesa corrente", "Tasse"])]
+    righe = []
+    ultimo = oggi.month if anno == oggi.year else 12
+    for m in range(1, ultimo + 1):
+        x = d[(d["anno"] == anno) & (d["mese"] == m)]
+        p = d[(d["anno"] == anno - 1) & (d["mese"] == m)]
+        corr, corr_p = x[x["tipo"] == "Spesa corrente"]["importo"].sum(), p[p["tipo"] == "Spesa corrente"]["importo"].sum()
+        tot, tot_p = x["importo"].sum(), p["importo"].sum()
+        righe.append({"Mese": MESI[m - 1] + (" (in corso)" if (anno, m) == (oggi.year, oggi.month) else ""),
+                      "n": m, "Spese correnti": corr,
+                      "% correnti": corr / corr_p - 1 if corr_p else None,
+                      "Tasse e addebiti": x[x["tipo"] == "Tasse"]["importo"].sum(), "Totale": tot,
+                      "% totale": tot / tot_p - 1 if tot_p else None})
+    return pd.DataFrame(righe)
+
+
+def sezione_mesi_anno(df: pd.DataFrame) -> None:
+    oggi = date.today()
+    anni = sorted({int(a) for a in df[df["tipo"].isin(["Spesa corrente", "Tasse"])]["anno"].dropna()}
+                  | {oggi.year}, reverse=True)
+    c1, _ = st.columns([1, 3])
+    anno = c1.selectbox("Anno", anni, key="pma_anno")
+    t = spese_mesi(df, anno)
+    completi = t[~t["Mese"].str.contains("in corso")]
+    st.caption(f"Ogni mese è confrontato con lo stesso mese del {anno - 1}. Due misure: **solo spese correnti**, "
+               "e **con tasse e addebiti** (F24, bolli, canoni e commissioni bancarie)."
+               + (" Il mese in corso è parziale e non entra nella media." if anno == oggi.year else ""))
+    if len(completi):
+        c = st.columns(4)
+        c[0].metric("🧾 Spese correnti", _euro0(t["Spese correnti"].sum()))
+        c[1].metric("📊 Media mensile correnti", _euro0(completi["Spese correnti"].mean()),
+                    help=f"Media dei {len(completi)} mesi completi")
+        c[2].metric("Σ Con tasse e addebiti", _euro0(t["Totale"].sum()))
+        c[3].metric("📊 Media mensile totale", _euro0(completi["Totale"].mean()),
+                    help=f"Media dei {len(completi)} mesi completi")
+    vista = t.drop(columns="n").copy()
+    somma = {"Mese": "TOTALE", "Spese correnti": t["Spese correnti"].sum(), "% correnti": None,
+             "Tasse e addebiti": t["Tasse e addebiti"].sum(), "Totale": t["Totale"].sum(), "% totale": None}
+    media = {"Mese": f"MEDIA ({len(completi)} mesi)", "Spese correnti": completi["Spese correnti"].mean(),
+             "% correnti": None, "Tasse e addebiti": completi["Tasse e addebiti"].mean(),
+             "Totale": completi["Totale"].mean(), "% totale": None}
+    vista = pd.concat([vista, pd.DataFrame([somma, media])], ignore_index=True)
+    vista = vista[["Mese", "Spese correnti", "% correnti", "Tasse e addebiti", "Totale", "% totale"]]
+    for k in ("% correnti", "% totale"):
+        vista[k] = vista[k].map(lambda v: "" if v is None or pd.isna(v) else f"{v:+.1%}".replace(".", ","))
+
+    def colore(v):
+        if not v:
+            return ""
+        return "color:#c62828" if v.startswith("+") else "color:#2e7d32"
+
+    st.dataframe(vista.style.format({k: _euro for k in ("Spese correnti", "Tasse e addebiti", "Totale")})
+                 .map(colore, subset=["% correnti", "% totale"])
+                 .apply(lambda r: ["font-weight:700" if r["Mese"] in ("TOTALE",) or r["Mese"].startswith("MEDIA")
+                                   else "" for _ in r], axis=1),
+                 hide_index=True, width="stretch", height=38 + 35 * len(vista),
+                 column_config={"Mese": st.column_config.TextColumn("Mese", width=150)})
+    lungo = t.melt(id_vars=["Mese", "n"], value_vars=["Spese correnti", "Totale"], var_name="Misura",
+                   value_name="Euro")
+    lungo["Misura"] = lungo["Misura"].map({"Spese correnti": "Solo spese correnti", "Totale": "Con tasse e addebiti"})
+    lungo["Mese breve"] = lungo["n"].map(lambda m: MESI[m - 1][:3])
+    ordine = [MESI[m - 1][:3] for m in t["n"]]
+    grafico = alt.Chart(lungo).mark_bar(cornerRadiusEnd=3).encode(
+        x=alt.X("Mese breve:N", sort=ordine, title=None, axis=alt.Axis(labelAngle=0)),
+        xOffset=alt.XOffset("Misura:N", sort=["Solo spese correnti", "Con tasse e addebiti"]),
+        y=alt.Y("Euro:Q", title="€"),
+        color=alt.Color("Misura:N", title=None, sort=["Solo spese correnti", "Con tasse e addebiti"],
+                        scale=alt.Scale(range=["#7B1E3A", "#D9A5B3"]), legend=alt.Legend(orient="top")),
+        tooltip=[alt.Tooltip("Mese:N"), alt.Tooltip("Misura:N"), alt.Tooltip("Euro:Q", format=",.0f")])
+    st.altair_chart(grafico.properties(height=280), width="stretch")
+
+
+# ==========================================================================
+# Sezione: investimenti e assicurazioni
+# ==========================================================================
+_PREFISSI_GENERICI = re.compile(r"^(ADDEBITO RATA ASSICURAZIONE|ACQUISTO/SOTTOSCRIZIONE|SOTTOSCRIZIONE|"
+                                r"COMPRAVENDITA TITOLI|BONIFICO)\s+-\s+")
+_RUMORE = [re.compile(p) for p in (r"\bDEC\b.*$", r"\b\d{2}[./]\d{2}[./]\d{2,4}\b", r"\bSOTT\.\s*",
+                                   r"\s+-\s*$", r"\s+IT$", r"\bMOGLIANO VENE\b", r"\bOP\.\s*%\S+.*$")]
+_NOTA_PRODOTTO = re.compile(r"^Prodotto:\s*([^·]+)")
+
+
+def prodotto(descrizione: str, note: str | None) -> str:
+    """Nome del prodotto per investimenti e polizze: dalla nota 'Prodotto: …' (es. dalle ricevute delle
+    polizze) se c'è, altrimenti dalla descrizione ripulita da date e prefissi generici."""
+    if isinstance(note, str) and (m := _NOTA_PRODOTTO.search(note)):
+        return m.group(1).strip()
+    t = _PREFISSI_GENERICI.sub("", (descrizione or "").upper())
+    for r in _RUMORE:
+        t = r.sub(" ", t)
+    t = re.sub(r"\b(UCI LIF|ULI) RATA\b", "P-PLAN (UCI LIFE) RATA", t)
+    return re.sub(r"\s{2,}", " ", t).strip(" -") or (descrizione or "")
+
+
+def sezione_inv_ass(df: pd.DataFrame) -> None:
+    tipi = {"Investimento": "📈 Investimenti", "Assicurazione": "🛡️ Assicurazioni"}
+    d = df[df["tipo"].isin(list(tipi))].copy()
+    if d.empty:
+        st.info("Nessun investimento o premio assicurativo registrato.")
+        return
+    oggi = date.today()
+    anni = sorted({int(a) for a in d["anno"].dropna()} | {oggi.year}, reverse=True)
+    c1, c2 = st.columns([1, 3])
+    anno = c1.selectbox("Anno", anni, key="pia_anno")
+    d = d[d["anno"] == anno]
+    mesi_presenti = sorted(int(m) for m in d["mese"].dropna().unique())
+    periodo = c2.segmented_control("Periodo", ["Tutto l'anno"] + [MESI[m - 1][:3] for m in mesi_presenti],
+                                   default="Tutto l'anno", key=f"pia_per_{anno}",
+                                   label_visibility="collapsed") or "Tutto l'anno"
+    if periodo != "Tutto l'anno":
+        d = d[d["mese"] == [MESI[m - 1][:3] for m in range(1, 13)].index(periodo) + 1]
+    if d.empty:
+        st.info("Nessun movimento nel periodo.")
+        return
+    d["prodotto"] = [prodotto(a, b) for a, b in zip(d["descrizione"], d["note"])]
+    inv = d[d["tipo"] == "Investimento"]["importo"].sum()
+    vita = d[d["categoria"] == regole.CAT_POLIZZE_VITA]["importo"].sum()
+    prot = d[(d["tipo"] == "Assicurazione") & (d["categoria"] != regole.CAT_POLIZZE_VITA)]["importo"].sum()
+    c = st.columns(4)
+    c[0].metric("📈 Investimenti", _euro0(inv), help="Fondi, SICAV, ETF, titoli, PAC, fondi pensione")
+    c[1].metric("☂️ Polizze vita e previdenza", _euro0(vita), help="Premi di polizze vita/risparmio e PIP")
+    c[2].metric("🛡️ Assicurazioni protezione", _euro0(prot), help="LTC, viaggio, sport, auto, casa…")
+    c[3].metric("Σ Totale", _euro0(inv + vita + prot))
+    disinv = df[(df["categoria"] == "Disinvestimenti") & (df["anno"] == anno)]
+    if periodo != "Tutto l'anno":
+        disinv = disinv[disinv["mese"] == [MESI[m - 1][:3] for m in range(1, 13)].index(periodo) + 1]
+    if len(disinv):
+        st.caption(f"🔄 Nello stesso periodo hai disinvestito {_euro(disinv['importo'].sum())} "
+                   f"({len(disinv)} operazioni): non sono sottratti qui.")
+
+    st.markdown("##### Per prodotto")
+    mesi_col = [MESI[m - 1][:3] for m in sorted(int(m) for m in d["mese"].unique())]
+    d["mese_breve"] = d["mese"].map(lambda m: MESI[int(m) - 1][:3])
+    piv = d.pivot_table(index=["categoria", "prodotto"], columns="mese_breve", values="importo", aggfunc="sum")
+    piv = piv.reindex(columns=mesi_col)
+    piv["Totale"] = piv.sum(axis=1)
+    piv["N."] = d.groupby(["categoria", "prodotto"]).size()
+    ordine_cat = {"Investimenti": 0, regole.CAT_POLIZZE_VITA: 1, "Assicurazioni": 2}
+    piv = piv.reset_index()
+    piv["_o"] = piv["categoria"].map(lambda c: ordine_cat.get(c, 9))
+    piv = piv.sort_values(["_o", "Totale"], ascending=[True, False]).drop(columns="_o")
+    piv = piv.rename(columns={"categoria": "Categoria", "prodotto": "Prodotto"})
+    piv = piv[["Categoria", "Prodotto", "N.", "Totale"] + mesi_col]
+    for k in ["Totale"] + mesi_col:
+        piv[k] = piv[k].map(lambda v: "" if pd.isna(v) else _euro(v))
+    st.dataframe(piv.style.set_properties(subset=["Totale"], **{"font-weight": "600"})
+                 .set_properties(subset=["Totale"] + mesi_col, **{"text-align": "right"}),
+                 hide_index=True, width="stretch", height=min(38 + 35 * len(piv), 600),
+                 column_config={"Prodotto": st.column_config.TextColumn("Prodotto", width=300),
+                                "Categoria": st.column_config.TextColumn("Categoria", width=170),
+                                "N.": st.column_config.NumberColumn("N.", width=45),
+                                "Totale": st.column_config.TextColumn("Totale", width=115),
+                                **{k: st.column_config.TextColumn(k, width=105) for k in mesi_col}})
+
+    with st.expander(f"📋 Tutti i movimenti ({len(d)})"):
+        tab = d.sort_values("data", ascending=False)[["data", "descrizione", "prodotto", "importo", "categoria",
+                                                       "metodo", "note"]].copy()
+        tab["note"] = tab["note"].fillna("")
+        st.dataframe(tab, hide_index=True, width="stretch",
+                     column_config={"data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                                    "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                                    "prodotto": "Prodotto",
+                                    "importo": st.column_config.NumberColumn("Importo €", format="localized",
+                                                                             step=0.01),
+                                    "categoria": "Categoria", "metodo": "Metodo", "note": "Note"})
+    st.caption("Il prodotto viene dalla descrizione del movimento. Per dargli un nome preciso scrivi nelle note "
+               "**Prodotto: nome** (dalla sezione 📋 Movimenti), oppure carica le ricevute delle polizze in "
+               "📥 Importa / Esporta.")
 
 
 # ==========================================================================
@@ -934,7 +1373,8 @@ def _bilancio(d: pd.DataFrame, gruppo: str) -> pd.DataFrame:
         righe.append({gruppo: chiave, "Entrate": tot["Entrata"], "Spese correnti": tot["Spesa corrente"],
                       "Tasse e addebiti": tot["Tasse"], "Uscite": uscite, "Risparmio": risp,
                       "% risparmio": risp / tot["Entrata"] if tot["Entrata"] else None,
-                      "Investito": tot["Investimento"], "Resta in liquidità": risp - tot["Investimento"]})
+                      "Assicurazioni": tot["Assicurazione"], "Investito": tot["Investimento"],
+                      "Resta in liquidità": risp - tot["Assicurazione"] - tot["Investimento"]})
     return pd.DataFrame(righe)
 
 
@@ -942,8 +1382,9 @@ def sezione_bilancio(df: pd.DataFrame) -> None:
     if df.empty:
         st.info("Nessun movimento.")
         return
-    st.caption("**Risparmio = entrate − (spese correnti + tasse e addebiti)**. Gli investimenti non sono una spesa: il "
-               "risparmio che non investi resta in liquidità. I giroconti tra i tuoi conti non contano.")
+    st.caption("**Risparmio = entrate − (spese correnti + tasse e addebiti)**. Investimenti e premi assicurativi "
+               "(polizze vita, previdenza, coperture) non sono spese correnti: il risparmio che non investi né "
+               "versi nelle polizze resta in liquidità. I giroconti tra i tuoi conti non contano.")
     c1, c2 = st.columns([1, 3])
     vista = c1.segmented_control("Vista", ["Per anno", "Per mese"], default="Per anno", key="pb_vista",
                                  label_visibility="collapsed") or "Per anno"
@@ -1181,6 +1622,49 @@ def _sezione_fasi() -> None:
                                         for k in ("Pagato", "Rimborsato", "Costo netto")})
 
 
+def _sezione_ricevute() -> None:
+    st.markdown("##### 🧾 Ricevute delle polizze")
+    st.caption("Carica le **ricevute di pagamento dei premi** (PDF, es. Generali), anche più insieme. Trovo il "
+               "pagamento corrispondente (stesso importo, pochi giorni dopo la ricevuta), lo metto nella categoria "
+               "giusta (☂️ Polizze vita e previdenza o 🛡️ Assicurazioni) e aggiungo nelle note il prodotto e il "
+               "numero di contratto, così in 💎 Investimenti e assicurazioni vedi per quale polizza hai pagato.")
+    v = st.session_state.get("pr_v", 0)
+    files = st.file_uploader("Ricevute", type=["pdf"], accept_multiple_files=True, key=f"pr_file_{v}")
+    if not files:
+        return
+    piano, righe = [], []
+    cid = _ids("pat_categorie")
+    for f in files:
+        try:
+            ric = ricevute.leggi_pdf(f)
+        except Exception as e:
+            st.error(f"{f.name}: {e}")
+            continue
+        nota, categoria = ricevute.descrivi(ric)
+        pag = ricevute.cerca_pagamento(ric)
+        righe.append({"Ricevuta": f"{ric['data']:%d/%m/%Y} · {_euro(ric['totale'])}",
+                      "Prodotto": nota.split(" · ")[0].replace("Prodotto: ", ""), "Categoria": categoria,
+                      "Pagamento trovato": (f"{pd.to_datetime(pag['data']):%d/%m/%Y} {pag['descrizione']} "
+                                            f"({pag['categoria']})" if pag else
+                                            "— non trovato: carica prima l'estratto conto della carta o del conto")})
+        if pag:
+            piano.append((pag, nota, cid.get(categoria)))
+    st.dataframe(pd.DataFrame(righe), hide_index=True, width="stretch")
+    if piano and st.button(f"🧾 Applica a {len(piano)} pagamenti", type="primary"):
+        with db.connessione() as conn:
+            for pag, nota, categoria_id in piano:
+                vecchia = pag["note"] or ""
+                if "ricevuta " in vecchia and nota.split(" · ")[1] in vecchia:
+                    nuova = vecchia
+                else:
+                    nuova = nota + (f" · {vecchia}" if vecchia else "")
+                conn.execute("UPDATE pat_movimenti SET note=?, categoria_id=COALESCE(?, categoria_id) WHERE id=?",
+                             (nuova, categoria_id, pag["id"]))
+        _flash(f"Ricevute applicate: {len(piano)} pagamenti", "🧾")
+        st.session_state["pr_v"] = v + 1
+        st.rerun()
+
+
 def _importazioni() -> None:
     """Elenco delle importazioni fatte (storico, estratti, controllo) con la possibilità di annullarle."""
     lotti = db.leggi("""SELECT m.origine, substr(m.creato, 1, 16) AS quando, COUNT(*) AS n,
@@ -1311,6 +1795,8 @@ def sezione_import_export(df: pd.DataFrame) -> None:
     st.divider()
     _sezione_fasi()
     st.divider()
+    _sezione_ricevute()
+    st.divider()
     _importazioni()
     st.divider()
     st.markdown("##### 📤 Esporta tutti i movimenti")
@@ -1414,12 +1900,40 @@ def sezione_controllo(df: pd.DataFrame) -> None:
     if ris["differenze"]:
         with st.expander(f"⚖️ Abbinati con una piccola differenza d'importo ({len(ris['differenze'])})",
                          expanded=True):
-            st.caption("Di solito commissioni sui pagamenti in valuta o importi arrotondati. Se vuoi, correggi "
-                       "l'importo dalla sezione 📋 Movimenti.")
-            st.dataframe(pd.DataFrame([{"Data": m.data.strftime("%d/%m/%Y"), "Estratto": m.testo[:60],
-                                        "Importo estratto": _euro(m.importo), "Nell'app": _riga_app(r),
-                                        "Differenza": _euro(m.importo - r["importo"])}
-                                       for m, r in ris["differenze"]]), hide_index=True, width="stretch")
+            st.caption("Di solito spese pagate in un'altra valuta (il cambio della banca e le commissioni differiscono "
+                       "da quello BCE) o importi arrotondati. Spunta **Allinea** per correggere l'importo nell'app con "
+                       "quello addebitato: le spese che avevi inserito in valuta sono già spuntate.")
+            tipi = _mappa_tipi()
+            righe_d = []
+            for m, r in ris["differenze"]:
+                in_val = isinstance(r.get("valuta"), str) and r.get("valuta") not in ("", "EUR")
+                righe_d.append({"allinea": in_val, "Data": m.data.strftime("%d/%m/%Y"), "Estratto": m.testo[:60],
+                                "Importo estratto": m.importo, "Nell'app": _riga_app(r),
+                                "Pagato in": (f"{r['importo_valuta']:,.2f} {r['valuta']}".replace(",", "X")
+                                              .replace(".", ",").replace("X", ".") if in_val else ""),
+                                "Differenza": round(m.importo - r["importo"] * segno_categoria(r["categoria"], tipi), 2),
+                                "_id": int(r["id"]), "_nuovo": round(m.importo * segno_categoria(r["categoria"], tipi), 2),
+                                "_vecchio": float(r["importo"])})
+            tab_d = pd.DataFrame(righe_d)
+            ed_d = st.data_editor(tab_d.drop(columns=["_id", "_nuovo", "_vecchio"]), hide_index=True, width="stretch",
+                                  disabled=[k for k in tab_d.columns if k != "allinea"], key=f"pc_diff_{v}",
+                                  column_config={"allinea": st.column_config.CheckboxColumn("Allinea", width="small"),
+                                                 "Importo estratto": st.column_config.NumberColumn(
+                                                     "Importo estratto", format="localized", step=0.01),
+                                                 "Differenza": st.column_config.NumberColumn(
+                                                     "Differenza", format="localized", step=0.01)})
+            scelte = tab_d[ed_d["allinea"].values]
+            if st.button(f"⚖️ Allinea {len(scelte)} importi all'estratto", disabled=scelte.empty,
+                         key=f"pc_allinea_{v}"):
+                db.backup(f"prima_allineamento_{datetime.now():%Y%m%d_%H%M}.db")
+                with db.connessione() as conn:
+                    for _, r in scelte.iterrows():
+                        nota = f"Importo allineato all'estratto (prima {_euro(r['_vecchio'])})"
+                        conn.execute("""UPDATE pat_movimenti SET importo=?, note = CASE WHEN note IS NULL OR note=''
+                                        THEN ? ELSE note || ' · ' || ? END WHERE id=?""",
+                                     (r["_nuovo"], nota, nota, int(r["_id"])))
+                _flash(f"Importi allineati all'estratto: {len(scelte)}", "⚖️")
+                st.rerun()
 
     if len(ris["solo_app"]):
         with st.expander(f"❓ Nell'app ma non negli estratti ({len(ris['solo_app'])})", expanded=True):
@@ -1471,7 +1985,8 @@ def contesto_ai() -> str:
 # ==========================================================================
 # Entry point
 # ==========================================================================
-SEZIONI = ["➕ Nuovo movimento", "📅 Spese mensili", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue", "💰 Entrate",
+SEZIONI = ["➕ Nuovo movimento", "📅 Spese mensili", "📋 Movimenti", "📊 Riepilogo mensile", "📈 Spese annue",
+           "🗓️ Spese dell'anno mese per mese", "💎 Investimenti e assicurazioni", "💰 Entrate",
            "⚖️ Bilancio entrate-uscite", "🏦 Patrimonio", "🔍 Controllo estratti", "⚙️ Categorie e metodi",
            "📥 Importa / Esporta"]
 
@@ -1483,18 +1998,21 @@ def render():
     _mostra_flash()
     st.title("💼 Gestione Patrimoniale e Spese")
     df = movimenti_df()
+    dfa = per_competenza(df)     # rimborsi collegati alle spese: contano nel mese della spesa
     if not df.empty:
-        _kpi(df)
+        _kpi(dfa)
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="pat_sezione", label_visibility="collapsed")
     st.divider()
     pagine = {
         "➕ Nuovo movimento": sezione_nuovo,
-        "📅 Spese mensili": lambda: sezione_mese(df),
+        "📅 Spese mensili": lambda: sezione_mese(dfa),
         "📋 Movimenti": lambda: sezione_movimenti(df),
-        "📊 Riepilogo mensile": lambda: sezione_riepilogo(df),
-        "📈 Spese annue": lambda: sezione_annue(df),
-        "💰 Entrate": lambda: sezione_entrate(df),
-        "⚖️ Bilancio entrate-uscite": lambda: sezione_bilancio(df),
+        "📊 Riepilogo mensile": lambda: sezione_riepilogo(dfa),
+        "📈 Spese annue": lambda: sezione_annue(dfa),
+        "🗓️ Spese dell'anno mese per mese": lambda: sezione_mesi_anno(dfa),
+        "💎 Investimenti e assicurazioni": lambda: sezione_inv_ass(dfa),
+        "💰 Entrate": lambda: sezione_entrate(dfa),
+        "⚖️ Bilancio entrate-uscite": lambda: sezione_bilancio(dfa),
         "🏦 Patrimonio": patrimonio.sezione_patrimonio,
         "🔍 Controllo estratti": lambda: sezione_controllo(df),
         "⚙️ Categorie e metodi": sezione_impostazioni,

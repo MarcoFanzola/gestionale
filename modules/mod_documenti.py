@@ -4,7 +4,7 @@ import streamlit as st
 MODULE_INFO = {
     "titolo": "Documenti e Pratiche Pending",
     "icona": "📂",
-    "ordine": 40,
+    "ordine": 30,
     "categorie_documenti": ["Pratiche pending", "Documenti vari"],
 }
 

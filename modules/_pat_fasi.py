@@ -173,6 +173,11 @@ def applica(piano: list[dict], metodo_id: int | None, categoria_id: int) -> tupl
                              (p["pratica"], p["data_valuta"].isoformat() if p["data_valuta"] else None, f["fattura"],
                               f["data_fattura"].isoformat(), f["richiesto"], f["non_rimborsabile"], f["liquidato"],
                               spesa["id"] if spesa else None, rid))
+                if spesa:   # il rimborso riduce proprio questa spesa (e conta nel suo mese)
+                    conn.execute("""INSERT INTO pat_rimborsi (rimborso_id, spesa_id, importo, origine)
+                                    VALUES (?,?,?, 'FASI') ON CONFLICT (rimborso_id, spesa_id)
+                                    DO UPDATE SET importo = excluded.importo""",
+                                 (rid, spesa["id"], f["liquidato"]))
     return len(piano), collegate
 
 

@@ -10,7 +10,6 @@ REGOLE = [
  ("Tasse e imposte", [r"RITENUTA", r"\bRIT\.", r"\bF24\b", r"\bBOLLO\b(?!.*(SPESA|NOTARILE))", r"\bIMU\b", r"\bTARI\b", r"IMPOSTA", r"AGENZIA (DELLE )?ENTRATE", r"\bIRPEF\b", r"CANONE RAI", r"TASSA", r"MULTA", r"CONTRAVVENZ", r"\bPAGOPA\b", r"\b730\b", r"ACI - "]),
  ("Investimenti", [r"\bPAC\b", r"VERSAMENTO FONDO", r"SOTTOSCRIZ", r"\bETF\b", r"BTP\b", r"FONDO PENSIONE"]),
  ("Abbonamenti e digitale", [r"^SKY\b", r"NETFLIX", r"\bDAZN\b", r"SPOTIFY", r"APPLE", r"ICLOUD", r"GOOGLE", r"AMAZON PRIME", r"PRIME VIDEO", r"DISNEY", r"NOW TV", r"ARUBA", r"FILESONIC", r"WUPLOAD", r"MICROSOFT", r"OFFICE 365", r"ABB\.", r"ABBONAMENTO", r"RICARICA", r"TIM\b", r"VODAFONE", r"WIND", r"ILIAD", r"FASTWEB", r"\bESIM\b", r"HOLAFLY", r"TRAVELSIM", r"APP STORE", r"PLAYSTATION", r"CHATGPT", r"OPENAI", r"CLAUDE", r"ANTHROPIC", r"YOUTUBE", r"AUDIBLE", r"KINDLE", r"MONDADORI", r"FOCUS", r"CORRIERE", r"GAZZETTA", r"SOLE 24", r"LINKEDIN", r"DROPBOX", r"NORDVPN", r"VPN"]),
- ("Assicurazioni", [r"ASSICURAZ", r"ASSIC\.", r"POLIZZA", r"\bASS\. ", r"GENIALLOYD", r"REALE MUTUA", r"ALLIANZ", r"GENERALI", r"UNIPOL", r"AXA\b", r"ZURICH", r"LINEAR\b", r"PRIMA\.IT", r"VERTI\b", r"CONTE\.IT", r"ASSIVIA", r"24H ASSISTANCE", r"HEYMONDO", r"AMV\b"]),
  ("Vino e cantina", [r"\bVINO\b", r"\bVINI\b", r"ENOTECA", r"WINE", r"CANTINA", r"BOTTIGLIE", r"MAGNUM", r"BAROLO", r"BARBARESCO", r"AMARONE", r"BRUNELLO", r"CHAMPAGNE", r"ORNELLAIA", r"SASSICAIA", r"TIGNANELLO", r"PASSIONEVINO", r"VINO\.COM", r"TANNICO", r"XTRAWINE", r"CALLMEWINE", r"VINATIS", r"BOTTIGLIERIA", r"ONAF", r"\bAIS\b", r"SOMMELIER", r"DEGUSTAZ", r"VIGNET", r"TENUTA", r"CHATEAU", r"DOMAINE", r"COURVOISIER", r"COGNAC", r"WHISK", r"GRAPPA", r"RHUM", r"\bRUM\b", r"GIN\b", r"MASI\b", r"VIVINO", r"CORTILIA"]),
  ("Ristoranti e bar", [r"RISTORANTE", r"\bREST\.", r"RESTAURANT", r"TRATTORIA", r"OSTERIA", r"PIZZ", r"\bBAR\b", r"CAFF", r"CAFE", r"APERITIVO", r"\bCENA\b", r"PRANZO", r"GASTROPUB", r"\bPUB\b", r"SUSHI", r"BURGER", r"MC ?DONALD", r"AUTOGRILL", r"STARBUCKS", r"GELAT", r"PASTICC", r"BISTRO", r"ROOFTOP", r"LOUNGE", r"KITCHEN", r"TAVERN", r"LOCANDA", r"BRASSERIE", r"DELIVEROO", r"JUST ?EAT", r"GLOVO", r"UBER ?EATS", r"BIRRERIA", r"ENOTAVOLA", r"STEAK", r"GRILL", r"KEBAB", r"RAMEN", r"TAPAS", r"VOUCHER CENA", r"CUISTO", r"DINER", r"BRUNCH", r"COLAZIONE"]),
  ("Spesa alimentare", [r"ESSELUNGA", r"CONAD", r"COOP\b", r"CARREFOUR", r"LIDL", r"\bPAM\b", r"IPER", r"SUPERMERCAT", r"U2\b", r"\bSPAR\b", r"EUROSPIN", r"PENNY", r"ALDI\b", r"TIGROS", r"BENNET", r"MACELLERIA", r"PANETTERIA", r"PANIFICIO", r"FRUTTA", r"SALUMERIA", r"GASTRONOMIA", r"PESCHERIA", r"SAPORE DI MARE", r"TESCO", r"AUCHAN", r"SIMPLY", r"NATURASI", r"EATALY", r"PECK\b", r"BOTTEGA", r"ALIMENTAR", r"MERCATO", r"\bDM\b", r"ROSSMANN", r"PRIVALIA"]),
@@ -28,9 +27,8 @@ INVESTIMENTI = [r"SOTTOSCRIZ", r"\bSOTT\.", r"COMPRAVENDITA", r"ACQUISTO\s+(DI\s
                 r"ACQUISTO\s+(AZION|OBBLIGAZ|ETF|FOND|BTP|CERTIFIC)", r"\bPAC\b", r"PIANO\s+(DI\s+)?ACCUMULO",
                 r"VERSAMENTO\s+(AGGIUNTIVO|FONDO|PIANO|PAC|PREMIO|POLIZZA)", r"\bSICAV\b", r"\bETF\b",
                 r"\bOBBLIGAZION", r"\bAZIONI\b", r"\bBTP\b", r"\bBSKT/", r"CERTIFICAT[OI]\s+(DI\s+)?INVESTIMENT", r"\bSWITCH\b", r"FONDO\s+PENSIONE",
-                r"\bFOND[OI]\s+(COMUNE|D.INVESTIMENTO|INVESTIMENTO)", r"\bTITOLI\s*-\s*SOTT",
-                # rate della polizza unit-linked UCI Life P-Plan (piano di accumulo in polizza, via Fineco)
-                r"\bUCI\s+LIF", r"\bULI\s+RATA", r"P-?PLAN"]
+                r"\bFOND[OI]\s+(COMUNE|D.INVESTIMENTO|INVESTIMENTO)", r"\bTITOLI\s*-\s*SOTT"]
+# (le rate del P-Plan e i premi delle polizze non sono investimenti: vedi categoria_assicurativa)
 _NON_INVESTIMENTI = [r"RITENUTA", r"\bRIT\.", r"IMPOSTA", r"BOLLO", r"COMMISSION", r"CEDOL", r"DIVIDEND",
                      r"CANONE", r"INTERESS"]
 _INV = [re.compile(p) for p in INVESTIMENTI]
@@ -38,9 +36,41 @@ _NON_INV = [re.compile(p) for p in _NON_INVESTIMENTI]
 
 
 def e_investimento(testo: str) -> bool:
-    """True se il testo descrive un acquisto di strumenti finanziari (non una spesa)."""
+    """True se il testo descrive un acquisto di strumenti finanziari (non una spesa né un premio assicurativo)."""
     t = (testo or "").upper()
+    if categoria_assicurativa(t):
+        return False
     return any(p.search(t) for p in _INV) and not any(p.search(t) for p in _NON_INV)
+
+
+# --------------------------------------------------------------------------
+# Prodotti assicurativi: né spese correnti, né tasse, né investimenti
+# --------------------------------------------------------------------------
+# premi di polizze vita / risparmio e piani pensionistici in forma assicurativa (PIP)
+_POLIZZE_VITA = [r"GENERALI\.IT", r"GENERALI ITALIA", r"PREMIO VITA", r"\bUCI\s+LIF", r"\bULI\s+RATA",
+                 r"P-?PLAN", r"CISALPINA", r"ADDEBITO RATA ASSICURAZIONE", r"\bPIP\b", r"UNIT.?LINKED"]
+# coperture di protezione: LTC, viaggio, sport, auto, casa, salute…
+_PROTEZIONE = [r"ASSICURAZ", r"ASSICUR\s+AZION", r"\bASSIC\.", r"POLIZZA", r"LUNGAVITA", r"\bLTC\b", r"ASSIVIA", r"24H\s*ASSISTANCE",
+               r"MULTISPORT", r"HEYMONDO", r"GENIALLOYD", r"REALE MUTUA", r"UNIPOL", r"\bAXA\b", r"ZURICH",
+               r"LINEAR\b", r"PRIMA\.IT", r"VERTI\b", r"CONTE\.IT", r"GENERTEL", r"\bAMV\b"]
+_NON_ASSICURAZIONI = [r"SINISTRO", r"RIMBORS", r"LIQUIDAZ", r"RISCATTO", r"SICAV", r"GLOBAL INVESTORS"]
+_VITA = [re.compile(p) for p in _POLIZZE_VITA]
+_PROT = [re.compile(p) for p in _PROTEZIONE]
+_NON_ASS = [re.compile(p) for p in _NON_ASSICURAZIONI]
+CAT_POLIZZE_VITA = "Polizze vita e previdenza"
+CAT_PROTEZIONE = "Assicurazioni"
+
+
+def categoria_assicurativa(testo: str) -> str | None:
+    """Categoria per un premio assicurativo pagato, oppure None."""
+    t = (testo or "").upper()
+    if any(p.search(t) for p in _NON_ASS):
+        return None
+    if any(p.search(t) for p in _VITA):
+        return CAT_POLIZZE_VITA
+    if any(p.search(t) for p in _PROT):
+        return CAT_PROTEZIONE
+    return None
 
 
 # Entrate che sono solo rientro di capitale investito (vendite, rimborsi di titoli e fondi): non sono reddito
@@ -61,6 +91,8 @@ _COMPILATE = [(c, [re.compile(p) for p in ps]) for c, ps in REGOLE]
 
 def categoria_da_regole(descrizione: str):
     d = (descrizione or "").upper()
+    if cat := categoria_assicurativa(d):
+        return cat
     if e_investimento(d):
         return "Investimenti"
     for categoria, schemi in _COMPILATE:

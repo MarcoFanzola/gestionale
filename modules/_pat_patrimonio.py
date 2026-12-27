@@ -576,13 +576,7 @@ def _riepilogo(df: pd.DataFrame) -> None:
         tab["Totale"] = tab.sum(axis=1)
     tab.loc["TOTALE"] = tab.sum()
     date_agg = u.groupby("istituto")["data"].max().dt.strftime("%d/%m/%Y")
-    tab.columns = [f"{k} · {date_agg[k]}" if k in date_agg else k for k in tab.columns]
-    tab = tab.reset_index().rename(columns={"voce": "Tipo"})
-    numeriche = [k for k in tab.columns if k != "Tipo"]
-    tab[numeriche] = tab[numeriche].map(_euro0)
-    st.dataframe(tab.style
-                 .apply(lambda r: ["font-weight:700" if r["Tipo"] == "TOTALE" else "" for _ in r], axis=1),
-                 hide_index=True, width="stretch")
+    st.html(_tabella_istituti(tab, date_agg))
 
     c1, c2 = st.columns([2, 3])
     c1.markdown("##### Composizione")
@@ -599,6 +593,40 @@ def _riepilogo(df: pd.DataFrame) -> None:
         c2.altair_chart(linea.properties(height=260), width="stretch")
 
     _prodotti(u)
+
+
+def _tabella_istituti(tab: pd.DataFrame, date_agg: pd.Series) -> str:
+    """Tabella tipo × istituto in HTML: colonne strette della stessa larghezza, intestazioni su più righe
+    (nome dell'istituto e data dell'aggiornamento), scorrimento orizzontale se le colonne sono tante."""
+    from html import escape
+    intest = ['<th class="pt-tipo">Tipo</th>']
+    for k in tab.columns:
+        data = f'<span class="pt-data">{date_agg[k]}</span>' if k in date_agg else ""
+        intest.append(f'<th class="{"pt-tot" if k == "Totale" else ""}">{escape(str(k))}{data}</th>')
+    righe = []
+    for voce, r in tab.iterrows():
+        classe = ' class="pt-totale"' if voce == "TOTALE" else ""
+        celle = "".join(f'<td class="{"pt-tot" if k == "Totale" else ""}">{"" if pd.isna(v) else _euro0(v)}</td>'
+                        for k, v in r.items())
+        righe.append(f'<tr{classe}><td class="pt-tipo">{escape(str(voce))}</td>{celle}</tr>')
+    return f"""<style>
+      .pt-wrap {{ overflow-x: auto; max-width: 100%; width: fit-content;
+                  border: 1px solid rgba(49,51,63,.12); border-radius: .5rem; }}
+      .pt {{ border-collapse: collapse; font-size: .875rem; font-family: "Source Sans Pro", sans-serif;
+             width: max-content; }}
+      .pt th, .pt td {{ padding: .45rem .7rem; border-bottom: 1px solid rgba(49,51,63,.08); }}
+      .pt th {{ width: 7.5rem; min-width: 7.5rem; max-width: 7.5rem; white-space: normal; text-align: right;
+                vertical-align: bottom; font-weight: 600; color: #444; background: #fafafa; line-height: 1.25; }}
+      .pt td {{ text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+      .pt .pt-tipo {{ text-align: left; width: 10.5rem; min-width: 10.5rem; max-width: 10.5rem;
+                      position: sticky; left: 0; background: #fff; }}
+      .pt th.pt-tipo {{ background: #fafafa; }}
+      .pt .pt-data {{ display: block; font-weight: 400; font-size: .78rem; color: #888; margin-top: .15rem; }}
+      .pt .pt-tot {{ background: #faf4f6; }}
+      .pt tr.pt-totale td {{ font-weight: 700; border-top: 2px solid rgba(123,30,58,.35); border-bottom: none; }}
+    </style>
+    <div class="pt-wrap"><table class="pt"><thead><tr>{"".join(intest)}</tr></thead>
+    <tbody>{"".join(righe)}</tbody></table></div>"""
 
 
 def _prodotti(u: pd.DataFrame) -> None:
