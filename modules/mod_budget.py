@@ -1862,28 +1862,36 @@ def _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, li
         disinvestito = float(m[m["categoria"] == "Disinvestimenti"]["importo"].sum())
         premi = float(m[m["categoria"] == "Polizze vita e previdenza"]["importo"].sum())
         rendite = float(m[m["categoria"] == "Rendite finanziarie"]["importo"].sum())
-        contributi = float(db.leggi("SELECT COALESCE(SUM(importo), 0) AS t FROM pat_contributi WHERE istituto=? "
-                                    "AND data > ? AND data <= ?", (b, f"{i['data']:%Y-%m-%d}",
-                                                                   f"{f['data']:%Y-%m-%d}"))[0]["t"])
+        contr = db.leggi("SELECT data, importo FROM pat_contributi WHERE istituto=? AND data > ? AND data <= ?",
+                         (b, f"{i['data']:%Y-%m-%d}", f"{f['data']:%Y-%m-%d}"))
+        contributi = float(sum(c["importo"] for c in contr))
         versamenti = investito - disinvestito + premi + contributi
+        # capitale medio investito (metodo di Dietz): ogni versamento pesa per il tempo in cui è rimasto investito
+        giorni = max((f["data"] - i["data"]).days, 1)
+        flussi = [(r["data"], r["importo"] * (-1 if r["categoria"] == "Disinvestimenti" else 1))
+                  for _, r in m[(m["tipo"] == "Investimento") | (m["categoria"].isin(["Disinvestimenti",
+                                                                                     "Polizze vita e previdenza"]))].iterrows()]
+        flussi += [(pd.Timestamp(c["data"]), c["importo"]) for c in contr]
+        capitale_medio = float(i["investito"]) + sum(
+            v * max(0, min(1, (f["data"] - pd.Timestamp(dt)).days / giorni)) for dt, v in flussi)
         if abs(i["investito"]) < 1 and abs(f["investito"]) < 1 and abs(versamenti) < 1:
             continue        # solo conto corrente (es. Wise): niente investimenti
         rendimento = float(f["investito"]) - float(i["investito"]) - versamenti
-        base = float(i["investito"]) + versamenti / 2
+        base = capitale_medio
         righe.append({"Banca / compagnia": b, "Valore 31/12": float(i["investito"]), "Versamenti netti": versamenti,
                       "Valore oggi": float(f["investito"]), "Al": f"{f['data']:%d/%m/%Y}",
                       "Rendimento di mercato": rendimento,
                       "% mercato": rendimento / base if base > 0 else None,
-                      "Cedole e dividendi": rendite, "contributi": contributi})
+                      "Cedole e dividendi": rendite, "contributi": contributi, "base": capitale_medio})
     if not righe:
         st.info("Servono le fotografie del patrimonio a inizio anno e di quest'anno.")
         return
     t = pd.DataFrame(righe)
     tot = {"Banca / compagnia": "TOTALE", "Al": ""}
     for k in ("Valore 31/12", "Versamenti netti", "Valore oggi", "Rendimento di mercato", "Cedole e dividendi",
-              "contributi"):
+              "contributi", "base"):
         tot[k] = t[k].sum()
-    base_tot = tot["Valore 31/12"] + tot["Versamenti netti"] / 2
+    base_tot = tot["base"]
     tot["% mercato"] = tot["Rendimento di mercato"] / base_tot if base_tot > 0 else None
     t.loc[len(t)] = tot
 
@@ -1894,8 +1902,9 @@ def _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, li
     c[3].metric("🌱 Rendimento di mercato", _euro0(tot["Rendimento di mercato"]),
                 (f"{tot['% mercato']:+.1%}".replace(".", ",") if tot["% mercato"] is not None else None),
                 help="Valore oggi − valore a inizio anno − versamenti netti. La percentuale è calcolata sul "
-                     "capitale medio investito (valore iniziale + metà dei versamenti).")
-    vista = t.drop(columns="contributi").copy()
+                     "capitale medio investito: ogni versamento conta per il tempo in cui è rimasto investito "
+                     "(es. un acquisto di marzo pesa circa per i tre quarti dell'anno).")
+    vista = t.drop(columns=["contributi", "base"]).copy()
     vista["% mercato"] = vista["% mercato"].map(lambda v: "" if v is None or pd.isna(v) else
                                                 f"{v:+.1%}".replace(".", ","))
     nomi = {"Banca / compagnia": "Istituto", "Valore 31/12": f"31/12/{anno - 1}", "Versamenti netti": "Versamenti",

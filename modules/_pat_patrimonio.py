@@ -977,9 +977,13 @@ def leggi_excel_storico(file) -> dict:
         etichetta = etichetta.strip()
         valori = {d: numero(grezzo.iat[i, j]) for j, d in colonne.items()}
         if not any(valori.values()) and not etichetta.lower().startswith("totale"):
-            # intestazione di un blocco
-            polizze = "POLIZZ" in etichetta.upper() or "PREVIDEN" in etichetta.upper()
-            blocco = None if polizze else _nome_istituto_excel(etichetta)
+            if "POLIZZ" in etichetta.upper() or "PREVIDEN" in etichetta.upper():
+                polizze, blocco = True, None          # inizia il blocco delle polizze
+                continue
+            tipo_riga = _voce_excel(etichetta)
+            if polizze or tipo_riga is None or tipo_riga[0] != "Altro":
+                continue                              # prodotto o voce vuoti (es. conto chiuso): si salta
+            polizze, blocco = False, _nome_istituto_excel(etichetta)   # intestazione di una banca
             continue
         if polizze:
             if etichetta.lower().startswith("totale"):
@@ -1029,6 +1033,8 @@ def _importa_storico() -> None:
                    "anno) e non cambiano il patrimonio di oggi. Vengono importate solo le banche ancora presenti "
                    "nell'ultima data del file.")
         v = st.session_state.setdefault("pp_xs_v", 0)
+        if st.session_state.get("pp_xs_msg"):
+            st.info(st.session_state.pop("pp_xs_msg"))
         file = st.file_uploader("Excel del patrimonio", type=["xlsx", "xls"], key=f"pp_xs_{v}")
         if not file:
             return
@@ -1078,8 +1084,23 @@ def _importa_storico() -> None:
                 if r["Voce"] != orig["Voce"]:
                     voce = (r["Voce"],) + tuple(voce[1:])
                 per_foto.setdefault((d, r["Istituto"] or ist), []).append(voce)
+            # una nuova importazione sostituisce le precedenti dall'Excel per le stesse date (anche di istituti
+            # letti male in passato); le fotografie da file della banca restano e hanno la precedenza
+            for d in scelte:
+                db.esegui("DELETE FROM pat_valori WHERE data=? AND origine='Excel storico'", (d.isoformat(),))
+            saltati = []
             for (d, ist), voci in per_foto.items():
+                proprie = db.leggi("""SELECT 1 FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id
+                                      WHERE i.nome=? AND v.data=? LIMIT 1""", (ist, d.isoformat()))
+                if proprie:
+                    saltati.append(f"{ist} ({d:%d/%m/%Y})")
+                    continue
                 salva_fotografia(ist, d, voci, "Excel storico", cambi_manuali=letto["cambi"][d])
+            db.esegui("""DELETE FROM pat_istituti WHERE id NOT IN (SELECT DISTINCT istituto_id FROM pat_valori)
+                         AND nome IN ('Mediolanum', 'Allianz')""")
+            if saltati:
+                st.session_state["pp_xs_msg"] = ("Non ho sovrascritto i valori già caricati dai documenti della "
+                                                 "banca per: " + ", ".join(saltati) + ".")
             st.session_state["pp_xs_v"] = v + 1
             st.success("Valori importati.")
             st.rerun()
