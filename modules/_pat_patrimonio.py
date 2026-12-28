@@ -244,8 +244,15 @@ def _voci_da_posizioni(pos: pd.DataFrame) -> list[tuple]:
     for r in pos.itertuples():
         nome = str(r.prodotto).strip() + (" (PAC)" if r.tipo == "Fondo (PAC)" else "")
         isin = r.isin if isinstance(r.isin, str) and len(r.isin) > 5 else None
+        # quote e valore quota quando il file li dà (export Portafoglio; il financial-reporting no). Per le
+        # obbligazioni il prezzo è in % del nominale: non è un valore quota, quindi non lo riporto
+        q = getattr(r, "quantita", None)
+        pz = getattr(r, "prezzo", None)
+        extra = {}
+        if r.tipo != "Obbligazione" and q and pz and not pd.isna(q) and not pd.isna(pz):
+            extra = {"quote": float(q), "prezzo": float(pz), "valuta_prezzo": r.valuta or "EUR"}
         voci.append((_TIPO_A_VOCE.get(r.tipo, "Fondi e Sicav"), f"{nome} · {isin}" if isin else nome,
-                     float(r.valore_mercato or 0), "EUR", {}))
+                     float(r.valore_mercato or 0), "EUR", extra))
     return voci
 
 
@@ -775,7 +782,9 @@ def _tabella_raggruppata(x: pd.DataFrame, chiave: str, it, aperto: bool) -> str:
             vq = it(r.prezzo, 6) + ("" if pd.isna(r.prezzo) or (r.valuta_prezzo or "EUR") == "EUR"
                                     else f" {r.valuta_prezzo}")
             rosso = " rosso" if not pd.isna(r.differenza) else ""
-            righe.append((gid, f"<tr class='pr {gid}{rosso}'><td>{h.escape(str(r.dettaglio or ''))}</td>"
+            nome = r.dettaglio if isinstance(r.dettaglio, str) and r.dettaglio.strip() else (
+                "Conto corrente" if r.voce == "Liquidità" else r.voce)
+            righe.append((gid, f"<tr class='pr {gid}{rosso}'><td>{h.escape(nome)}</td>"
                                f"<td class='n'>{it(r.quote, 6)}</td><td class='n'>{vq}</td>"
                                f"<td class='n'>{it(r.controvalore)}</td><td class='n r'>{it(r.riscatto)}</td>"
                                f"<td class='n r'>{it(r.valore)}</td><td class='n r'>{it(r.differenza)}</td>"
