@@ -75,6 +75,24 @@ def leggi_fineco_portafoglio(file) -> pd.DataFrame:
     return out
 
 
+def leggi_fineco_reporting(file) -> pd.DataFrame:
+    """Export «financial-reporting» di Fineco (dossier in consulenza Advice), foglio «Posizioni Aperte»: niente ISIN
+    né prezzo di carico, ma valore attuale e P&L; il costo è valore − P&L."""
+    d = pd.read_excel(file, sheet_name="Posizioni Aperte")
+    d.columns = [str(c).strip() for c in d.columns]
+    d = d[d["Nome"].notna()]
+    valore = d["Valore attuale €"].map(_num)
+    pl = d["P&L €"].map(_num).fillna(0)
+    tipi = {"fondi e sicav": "Fondo", "etf": "ETF", "azioni": "Azione", "obbligazioni": "Obbligazione"}
+    out = pd.DataFrame({
+        "prodotto": d["Nome"].astype(str).str.strip(), "isin": None,
+        "tipo": d["Tipo"].astype(str).str.strip().str.lower().map(lambda t: tipi.get(t, t.capitalize())),
+        "quantita": None, "valuta": d["Divisa"].astype(str).str.strip(),
+        "valore_carico": (valore - pl).round(2), "valore_mercato": valore})
+    out["istituto"] = "Fineco"
+    return out
+
+
 def leggi_mediobanca_posizioni(file) -> pd.DataFrame:
     """File «I miei titoli» (.csv) di Mediobanca Premier: il costo è il controvalore meno l'utile/perdita."""
     d = pd.read_csv(file, sep=";", dtype=str, encoding_errors="replace")
@@ -97,6 +115,10 @@ def leggi_file(file) -> pd.DataFrame:
     if nome.endswith(".csv"):
         return leggi_mediobanca_posizioni(file)
     try:
+        fogli = pd.ExcelFile(file).sheet_names
+        file.seek(0)
+        if "Posizioni Aperte" in fogli:
+            return leggi_fineco_reporting(file)
         return leggi_fineco_portafoglio(file)
     except StopIteration:
         raise ValueError("Non riconosco il file: servono l'export «Portafoglio» di Fineco (.xls) o «I miei "
@@ -135,7 +157,8 @@ def _euro(x) -> str:
 
 def _carica() -> None:
     v = st.session_state.setdefault("ppos_v", 0)
-    files = st.file_uploader("Export Portafoglio Fineco (.xls, uno per dossier) e «I miei titoli» Mediobanca (.csv)",
+    files = st.file_uploader("Fineco: export Portafoglio (.xls) e, per il dossier Advice, «financial-reporting» (.xls); "
+                             "Mediobanca: «I miei titoli» (.csv)",
                              type=["xls", "xlsx", "csv"], accept_multiple_files=True, key=f"ppos_f_{v}")
     if not files:
         return
@@ -149,7 +172,7 @@ def _carica() -> None:
         return
     pos = pd.concat(letti, ignore_index=True)
     riep = pos.groupby("istituto").agg(n=("prodotto", "size"), valore=("valore_mercato", "sum"))
-    st.success(" · ".join(f"**{i}**: {r.n} prodotti, {_euro(r.valore)}" for i, r in riep.iterrows()))
+    st.success(" · ".join(f"**{i}**: {int(r.n)} prodotti, {_euro(r.valore)}" for i, r in riep.iterrows()))
     if pos["istituto"].eq("Fineco").any() and sum(1 for f in files if not f.name.lower().endswith(".csv")) == 1:
         st.info("Hai caricato un solo file Fineco: se hai due dossier, caricali **insieme**, altrimenti il secondo "
                 "sostituisce il primo.")
@@ -181,8 +204,9 @@ def sezione_dettaglio() -> None:
     x = pos[pos["istituto"].isin(scelti) & pos["tipo"].isin(tipi_scelti)].copy()
     if x.empty:
         return
+    x["chiave"] = x["isin"].where(x["isin"].notna() & (x["isin"].astype(str).str.len() > 5), x["prodotto"])
     if raggruppa:
-        x = x.groupby(["istituto", "isin"], as_index=False).agg(
+        x = x.groupby(["istituto", "chiave"], as_index=False).agg(isin=("isin", "first"),
             prodotto=("prodotto", "first"), tipo=("tipo", "first"), data=("data", "max"),
             valore_carico=("valore_carico", "sum"), valore_mercato=("valore_mercato", "sum"))
     x["guadagno"] = x["valore_mercato"] - x["valore_carico"]
@@ -218,10 +242,10 @@ def sezione_dettaglio() -> None:
     # i 10 migliori e i 10 peggiori per guadagno in euro
     if len(x) > 4:
         top = pd.concat([x.nlargest(10, "guadagno"), x.nsmallest(10, "guadagno")]).drop_duplicates(
-            subset=["istituto", "isin"])
+            subset=["istituto", "chiave"])
         top["nome"] = top["prodotto"].str.slice(0, 30)
         doppi = top["nome"].duplicated(keep=False)
-        top.loc[doppi, "nome"] = top.loc[doppi, "nome"] + " · " + top.loc[doppi, "isin"].str[-4:]
+        top.loc[doppi, "nome"] = top.loc[doppi, "nome"] + " · " + top.loc[doppi, "chiave"].astype(str).str[-4:]
         top["segno"] = top["guadagno"].map(lambda g: "positivo" if g >= 0 else "negativo")
         graf = alt.Chart(top).mark_bar().encode(
             y=alt.Y("nome:N", sort="-x", title=None, axis=alt.Axis(labelLimit=240)),
