@@ -25,7 +25,6 @@ MODULE_INFO = {
     "icona": "💼",
     "ordine": 10,
     "categorie_documenti": ["Estratti conto", "Investimenti", "Ricevute e scontrini"],
-    "avvisi": "avvisi_home",     # funzione del modulo: numero di cose da fare, mostrato nella pagina iniziale
 }
 
 USCITA, ENTRATA = "➖ Uscita", "➕ Entrata"
@@ -2501,14 +2500,6 @@ def controlli_dati() -> list[str]:
     return avvisi
 
 
-def avvisi_home() -> int:
-    """Numero di cose da fare, per il riquadro nella pagina iniziale."""
-    try:
-        return sum(1 for r in _stato_promemoria() if r["stato"] in ("vecchio", "fermo", "mai")) + len(controlli_dati())
-    except Exception:
-        return 0
-
-
 def _vai_import() -> None:
     st.session_state["pat_sezione"] = "📥 Importa / Esporta"
 
@@ -2522,9 +2513,14 @@ def banner_promemoria() -> None:
         return
     righe = [f"{'🔴' if r['stato'] in ('fermo', 'mai') else '🟠'} {r['cosa']}"
              + (f" (fermo al {r['al']:%d/%m})" if r["al"] else " (mai caricato)") for r in da_fare]
+    titoli = [re.search(r"\*\*(.+?)\*\*", a)[1] if re.search(r"\*\*(.+?)\*\*", a) else a[:40] for a in avvisi]
+    parti = []
+    if da_fare:
+        parti.append(f"**{len(da_fare)} da caricare**: " + " · ".join(righe[:5]) + (" …" if len(righe) > 5 else ""))
+    if avvisi:
+        parti.append(f"**{len(avvisi)} da sistemare**: " + " · ".join(titoli[:4]) + (" …" if len(titoli) > 4 else ""))
     c = st.columns([6, 1])
-    c[0].warning(f"📋 **{len(da_fare)} caricamenti da fare**" + (f" e **{len(avvisi)} cose da sistemare**"
-                 if avvisi else "") + ": " + " · ".join(righe[:6]) + (" …" if len(righe) > 6 else ""))
+    c[0].warning("📋 " + " — ".join(parti))
     c[1].button("📋 Apri la lista", on_click=_vai_import, key="pat_banner_vai", width="stretch")
 
 

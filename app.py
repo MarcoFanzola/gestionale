@@ -53,7 +53,7 @@ st.set_page_config(
     page_title="Gestionale personale",
     page_icon=str(_ICONA) if _ICONA.exists() else "🗂️",
     layout="wide",
-    initial_sidebar_state="auto",   # aperto su PC, chiuso sul telefono
+    initial_sidebar_state="collapsed",   # nessun menu laterale: si naviga dalla pagina iniziale
 )
 
 PAGINA_INBOX = "__inbox__"
@@ -133,7 +133,7 @@ if st.query_params.get("scambio"):
     st.stop()
 
 # --------------------------------------------------------------------------
-# Menu laterale
+# Impostazioni di pagina
 # --------------------------------------------------------------------------
 # Pagina in italiano e "da non tradurre": niente proposta di traduzione del browser
 st.html("""<script>
@@ -189,35 +189,34 @@ st.html("""<style>
 
 if _ICONA.exists():
     st.logo(str(_ICONA), size="large")
-with st.sidebar:
-    st.markdown("## Gestionale personale")
-    n_inbox = inbox.conta_file()
+# Navigazione: niente menu laterale, si passa sempre dalla pagina iniziale (riquadri) e dal tasto Home
+n_inbox = inbox.conta_file()
+voci_menu = sorted([(m["ordine"], m["id"]) for m, _ in moduli if not m.get("nascosto")]
+                   + [(ORDINE_INBOX, PAGINA_INBOX)])
+opzioni = [PAGINA_HOME] + [pid for _, pid in voci_menu]
+if st.session_state.get("pagina") not in opzioni:
+    st.session_state["pagina"] = PAGINA_HOME
+pagina = st.session_state["pagina"]
 
-    voci_menu = sorted([(m["ordine"], m["id"]) for m, _ in moduli if not m.get("nascosto")]
-                       + [(ORDINE_INBOX, PAGINA_INBOX)])
-    opzioni = [PAGINA_HOME] + [pid for _, pid in voci_menu]
+st.html("""<style>
+  [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"], [data-testid="stExpandSidebarButton"],
+  [data-testid="stSidebarCollapseButton"] { display: none !important; }
+  .st-key-torna_home button { font-size: 1.15rem !important; font-weight: 600; padding: .55rem 1.4rem !important;
+    border-radius: .9rem !important; border: 1px solid rgba(123,30,58,.35) !important; color: #7B1E3A !important;
+    background: #fbf7f8 !important; min-height: 2.9rem; }
+  .st-key-torna_home button:hover { background: #f3e9ec !important; border-color: #7B1E3A !important; }
+  .st-key-torna_home button p { font-size: 1.15rem !important; }
+  .st-key-torna_home [data-testid="stIconMaterial"] { font-size: 1.5rem !important; }
+</style>""")
 
-    def etichetta(pid: str) -> str:
-        if pid == PAGINA_HOME:
-            return "🏠 Home"
-        if pid == PAGINA_INBOX:
-            return f"📥 Inbox da mobile ({n_inbox})" if n_inbox else "📥 Inbox da mobile"
-        m = per_id[pid][0]
-        return f"{m['icona']} {m['titolo']}"
 
-    if st.session_state.get("pagina") not in opzioni:
-        st.session_state["pagina"] = opzioni[0]
-    pagina = st.radio("Sezioni", opzioni, format_func=etichetta, key="pagina",
-                      label_visibility="collapsed")
-
+def _pannello_sistema() -> None:
+    """In fondo alla pagina iniziale: avvisi e strumenti di sistema (prima stavano nel menu laterale)."""
     if n_inbox:
         st.info(f"📲 {n_inbox} file in arrivo dallo smartphone da smistare.")
-
     for nome, err in errori_import + errori_init:
         with st.expander(f"⚠️ Problema nel modulo '{nome}'"):
             st.code(err)
-
-    st.divider()
     with st.expander("ℹ️ Sistema"):
         accesso.pannello_utente()
         st.caption(("Versione online" if db.IN_CLOUD else f"Versione sul PC · cartella `{db.BASE_DIR.name}`")
@@ -256,6 +255,8 @@ with st.sidebar:
                                          help="Spegne il Gestionale. Per riaprirlo usa il collegamento nel menu Start."):
             st.success("Gestionale chiuso: puoi chiudere questa finestra.")
             threading.Timer(1.5, os._exit, args=(0,)).start()
+
+
 
 # --------------------------------------------------------------------------
 # Pagina iniziale: le sezioni come riquadri (tile)
@@ -307,23 +308,18 @@ def pagina_iniziale() -> None:
             if pid == PAGINA_INBOX:
                 icona, titolo = "📥", "Inbox da mobile" + (f" ({n_inbox})" if n_inbox else "")
             else:
-                m, mod = per_id[pid]
+                m = per_id[pid][0]
                 icona, titolo = m["icona"], m["titolo"]
-                if m.get("avvisi") and hasattr(mod, m["avvisi"]):
-                    try:
-                        n = getattr(mod, m["avvisi"])()
-                    except Exception:
-                        n = 0
-                    if n:
-                        titolo += f" · ⚠️ {n} da aggiornare"
             st.button(titolo, icon=icona, key=f"tile_{pid}", on_click=_vai, args=(pid,))
+    st.divider()
+    _pannello_sistema()
 
 
 # --------------------------------------------------------------------------
 # Pagina selezionata
 # --------------------------------------------------------------------------
 if pagina != PAGINA_HOME:
-    st.button("Home", icon=":material/home:", type="tertiary", key="torna_home", on_click=_vai,
+    st.button("Home", icon=":material/home:", key="torna_home", on_click=_vai,
               args=(PAGINA_HOME,), help="Torna alla pagina iniziale con tutte le sezioni")
 if pagina == PAGINA_HOME:
     pagina_iniziale()

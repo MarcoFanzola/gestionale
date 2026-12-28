@@ -377,12 +377,14 @@ def sezione_dettaglio(flussi: pd.DataFrame | None = None) -> None:
         return
     _costi_manuali(altri)
     istituti = sorted(pos["istituto"].unique())
-    c = st.columns([2, 2, 1])
-    scelti = c[0].multiselect("Istituto", istituti, default=istituti, key="ppos_ist")
+    breve = lambda n: "Arti & Mestieri" if "Arti & Mestieri" in n else n
+    # pulsanti a scelta multipla: si vedono tutti, un clic aggiunge o toglie
+    scelti = st.pills("Istituto", istituti, selection_mode="multi", default=istituti, format_func=breve,
+                      key="ppos_ist") or istituti
     tipi = sorted(pos["tipo"].dropna().unique())
-    tipi_scelti = c[1].multiselect("Tipo", tipi, default=tipi, key="ppos_tipo")
-    raggruppa = c[2].toggle("Unisci ISIN", value=True, key="ppos_unisci",
-                            help="Somma lo stesso prodotto tenuto in più dossier o in più righe (es. PAC + fondo)")
+    tipi_scelti = st.pills("Tipo", tipi, selection_mode="multi", default=tipi, key="ppos_tipo") or tipi
+    raggruppa = st.toggle("Unisci ISIN", value=True, key="ppos_unisci",
+                          help="Somma lo stesso prodotto tenuto in più dossier o in più righe (es. PAC + fondo)")
     x = pos[pos["istituto"].isin(scelti) & pos["tipo"].isin(tipi_scelti)].copy()
     if x.empty:
         return
