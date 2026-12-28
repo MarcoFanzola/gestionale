@@ -2383,8 +2383,8 @@ PROMEMORIA = [
     ("🌍 Wise", "transaction-history (.csv)", "🔍 Controllo estratti", "mese", ("Carta Wise",)),
     ("🏛️ Patrimonio", "Fineco *Patrimonio totale* (.xls), Mediobanca *I miei titoli* (.csv), K&H estratti PDF",
      "🏦 Patrimonio", "mese", "patrimonio"),
-    ("🔎 Dettaglio titoli", "Fineco: export del Portafoglio di ogni dossier (portafoglio-export.xls); Mediobanca: "
-     "«I miei titoli» (.csv)", "🔄 Flussi e rendimenti → Dettaglio per prodotto", "mese", "posizioni"),
+    ("🔎 Dettaglio titoli", "Fineco: export del Portafoglio del dossier principale (portafoglio-export.xls) e "
+     "«financial-reporting» del dossier Advice (.xls); Mediobanca: «I miei titoli» (.csv)", "🔄 Flussi e rendimenti → Dettaglio per prodotto", "mese", "posizioni"),
     ("🏢 Fondo pensione (Anima)", "dal sito Anima l'export dei movimenti (export-transactions.xlsx)",
      "📥 Importa / Esporta → Contributi al fondo pensione", "trimestre", "contributi"),
     ("🩺 Rimborsi FASI", "PDF della liquidazione", "📥 Importa / Esporta → FASI", "quando arrivano", None),

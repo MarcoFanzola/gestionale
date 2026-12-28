@@ -176,6 +176,9 @@ def _carica() -> None:
     if pos["istituto"].eq("Fineco").any() and sum(1 for f in files if not f.name.lower().endswith(".csv")) == 1:
         st.info("Hai caricato un solo file Fineco: se hai due dossier, caricali **insieme**, altrimenti il secondo "
                 "sostituisce il primo.")
+    doppi = int(pos[pos["isin"].notna()].duplicated(subset=["istituto", "isin", "quantita", "valore_mercato"]).sum())
+    if doppi > 5:
+        st.warning(f"{doppi} posizioni compaiono due volte: forse hai caricato due volte lo stesso file.")
     if st.button("💾 Salva le posizioni di oggi", type="primary", key=f"ppos_ok_{v}"):
         salva(pos, date.today())
         st.session_state["ppos_v"] = v + 1
