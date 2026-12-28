@@ -307,8 +307,15 @@ def pagina_iniziale() -> None:
             if pid == PAGINA_INBOX:
                 icona, titolo = "📥", "Inbox da mobile" + (f" ({n_inbox})" if n_inbox else "")
             else:
-                m = per_id[pid][0]
+                m, mod = per_id[pid]
                 icona, titolo = m["icona"], m["titolo"]
+                if m.get("avvisi") and hasattr(mod, m["avvisi"]):
+                    try:
+                        n = getattr(mod, m["avvisi"])()
+                    except Exception:
+                        n = 0
+                    if n:
+                        titolo += f" · ⚠️ {n} da aggiornare"
             st.button(titolo, icon=icona, key=f"tile_{pid}", on_click=_vai, args=(pid,))
 
 

@@ -321,12 +321,16 @@ def leggi_generali_pdf(file, nome_file: str = "") -> dict:
         prodotto = "GenerAzione Previdente" if "GenerAzione Previdente" in t else "Piano pensionistico"
         nome_pip = f"{prodotto} (PIP n. {numero[1] if numero else '?'})"
         comparti = _comparti_pip(testo)
+        # totale versato dall'iscrizione (serve al guadagno per prodotto): lo scrivo sulla prima riga
+        versato = re.search(r"€ ?([\d.]+,\d{2})\s*Hai versato", t)
+        nota = f" · versato {versato[1]} €" if versato else ""
         if comparti and abs(sum(c[3] for c in comparti) - _euro_it(m[1])) < 1:
-            for nome_c, quote, prezzo, valore in comparti:
+            for k, (nome_c, quote, prezzo, valore) in enumerate(comparti):
                 extra = {"quote": quote, "prezzo": prezzo, "valuta_prezzo": "EUR"} if quote else {}
-                voci.append(("Fondo pensione / TFR", f"{nome_pip} · comparto {nome_c}", valore, "EUR", extra))
+                voci.append(("Fondo pensione / TFR", f"{nome_pip} · comparto {nome_c}" + (nota if k == 0 else ""),
+                             valore, "EUR", extra))
         else:
-            voci.append(("Fondo pensione / TFR", nome_pip, _euro_it(m[1])))
+            voci.append(("Fondo pensione / TFR", nome_pip + nota, _euro_it(m[1])))
     elif m := re.search(r"Valore di riscatto:\s*€ ?([\d.]+,\d{2})", t):
         nome = re.search(r"Riepilogo della polizza vita (.+?)\s+n° ?(\d+)", re.sub(r"\s+", " ", t))
         quando = re.search(r"alla data del (\d{2})/(\d{2})/(\d{4})", t)
@@ -366,8 +370,10 @@ def leggi_anima_pdf(file, nome_file: str = "") -> dict:
     riga_q = re.search(r"^[A-Z][A-Z0-9 +]+? \d+,\d{2}% [\d.]+,\d+ [\d.]+,\d+ [\d.]+,\d{2} \d+,\d{2}% "
                        r"([\d.]+,\d+) ([\d.]+,\d+) ([\d.]+,\d{2})$", testo, re.M)
     codice = re.search(r"Codice di iscrizione: ?(\d+)", testo)
+    versato = re.search(r"=\s*€\s*([\d.]+,\d{2})\s*€\s*-?[\d.]+,\d{2}\s*€\s*-?[\d.]+,\d{2}\s*€\s*[\d.]+,\d{2}\s*"
+                        r"Hai versato", re.sub(r"\s+", " ", testo))
     dettaglio = "Arti & Mestieri" + (f" · comparto {comparto[1].strip().title()}" if comparto else "") + \
-        (f" (iscrizione n. {codice[1]})" if codice else "")
+        (f" (iscrizione n. {codice[1]})" if codice else "") + (f" · versato {versato[1]} €" if versato else "")
     extra = {"quote": _euro_it(riga_q[1]), "prezzo": _euro_it(riga_q[2]), "valuta_prezzo": "EUR"} if riga_q else {}
     return {"data": date(int(a), int(mm), int(g)),
             "voci": [("Fondo pensione / TFR", dettaglio, _euro_it(valore), "EUR", extra)],

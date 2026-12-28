@@ -25,6 +25,7 @@ MODULE_INFO = {
     "icona": "💼",
     "ordine": 10,
     "categorie_documenti": ["Estratti conto", "Investimenti", "Ricevute e scontrini"],
+    "avvisi": "avvisi_home",     # funzione del modulo: numero di cose da fare, mostrato nella pagina iniziale
 }
 
 USCITA, ENTRATA = "➖ Uscita", "➕ Entrata"
@@ -1926,7 +1927,10 @@ def _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, li
                ". Le polizze contano al valore di riscatto. I fiorini sono convertiti al cambio della fotografia.")
 
     with st.expander("🔎 Dettaglio per prodotto: guadagno di ogni titolo, fondo, ETF e certificato"):
-        posizioni.sezione_dettaglio()
+        utili = df[(df["tipo"] == "Investimento") | df["categoria"].isin(["Disinvestimenti",
+                                                                         "Polizze vita e previdenza"])].copy()
+        utili["ist"] = [istituto_versamento(r) for _, r in utili.iterrows()]
+        posizioni.sezione_dettaglio(utili)
 
     # ---- 3 · sintesi
     st.divider()
@@ -2368,71 +2372,195 @@ def esporta_excel(df: pd.DataFrame) -> bytes:
     return buf.getvalue()
 
 
-# Promemoria dei file da caricare: (cosa, file da scaricare, dove caricarlo, ogni quanto, metodi o istituto da cui
-# ricavare l'ultimo dato presente). Solo descrizioni: nessun dato personale.
+# Promemoria dei file da caricare: (cosa, file, dove lo scarichi, dove caricarlo, ogni quanto, fonte della data
+# dell'ultimo dato presente). Solo descrizioni: nessun dato personale. «Dove lo scarichi» si può correggere
+# dall'app (salvato in app_meta).
 PROMEMORIA = [
-    ("🏦 Fineco (conto, carta e titoli)", "report **estratto conto** dal 1° gennaio a oggi (movements_….xlsx): "
-     "quando crei il report **flagga «Trading» e «Carta di credito»**, così contiene anche le spese della carta, "
-     "gli acquisti e le vendite di titoli e i piani di accumulo",
-     "🔍 Controllo estratti (basta questo: entrate, spese, carta e titoli)", "mese",
-     ("Conto Fineco", "Carta Fineco")),
-    ("🏦 Conto Mediobanca Premier", "lista movimenti (.csv)", "🔍 Controllo estratti", "mese",
+    ("🏦 Fineco · movimenti", "Report estratto conto **dal 1° gennaio a oggi** (movements_….xlsx), creato **flaggando "
+     "«Trading» e «Carta di credito»**: contiene conto, carta e compravendite di titoli",
+     "Sito Fineco → Conto → Movimenti → Estratto conto / report → Excel",
+     "🔍 Controllo estratti", "mese", ("Conto Fineco", "Carta Fineco")),
+    ("🏦 Mediobanca · movimenti", "Lista movimenti del conto (.csv)",
+     "Sito Mediobanca Premier → Conto → Movimenti → esporta CSV", "🔍 Controllo estratti", "mese",
      ("Conto Mediobanca",)),
-    ("🇭🇺 K&H", "számlatörténet (.xls) del conto in euro, in fiorini e del conto titoli", "🔍 Controllo estratti",
-     "mese", ("Carta K&H", "Conto K&H")),
-    ("🌍 Wise", "transaction-history (.csv)", "🔍 Controllo estratti", "mese", ("Carta Wise",)),
-    ("🏛️ Patrimonio", "Fineco *Patrimonio totale* (.xls), Mediobanca *I miei titoli* (.csv), K&H estratti PDF",
-     "🏦 Patrimonio", "mese", "patrimonio"),
-    ("🔎 Dettaglio titoli", "Fineco: export del Portafoglio del dossier principale (portafoglio-export.xls) e "
-     "«financial-reporting» del dossier Advice (.xls); Mediobanca: «I miei titoli» (.csv)", "🔄 Flussi e rendimenti → Dettaglio per prodotto", "mese", "posizioni"),
-    ("🏢 Fondo pensione (Anima)", "dal sito Anima l'export dei movimenti (export-transactions.xlsx)",
-     "📥 Importa / Esporta → Contributi al fondo pensione", "trimestre", "contributi"),
-    ("🩺 Rimborsi FASI", "PDF della liquidazione", "📥 Importa / Esporta → FASI", "quando arrivano", None),
-    ("🧾 Ricevute Generali", "PDF delle quietanze", "📥 Importa / Esporta → ricevute", "quando arrivano", None),
-    ("🛡️ Polizze e fondo pensione", "riepiloghi Generali e prospetto Anima (PDF)", "🏦 Patrimonio", "anno", None),
+    ("🇭🇺 K&H · movimenti", "Számlatörténet (.xls) di **ogni** conto: euro, fiorini, conto titoli",
+     "K&H e-bank → Számlák → Számlatörténet → export", "🔍 Controllo estratti", "mese", ("Carta K&H", "Conto K&H")),
+    ("🌍 Wise · movimenti", "Transaction history (.csv)", "Wise → Estratti conto → esporta CSV",
+     "🔍 Controllo estratti", "mese", ("Carta Wise",)),
+    ("🏛️ Fineco · patrimonio", "Patrimonio totale (.xls): conto, titoli e P-Plan",
+     "Sito Fineco → Portafoglio → Patrimonio → Excel", "🏦 Patrimonio → Fineco", "mese", ("foto", "Fineco")),
+    ("🏛️ Mediobanca · patrimonio", "«I miei titoli» (.csv) **+ saldo del conto scritto a mano** nella riga Liquidità",
+     "Sito Mediobanca Premier → Investimenti → I miei titoli → CSV", "🏦 Patrimonio → Mediobanca Premier", "mese",
+     ("foto", "Mediobanca Premier")),
+    ("🏛️ K&H · patrimonio", "Estratti PDF del conto in euro, in fiorini e del conto titoli",
+     "K&H e-bank → Kivonatok (estratti) → PDF", "🏦 Patrimonio → K&H", "mese", ("foto", "K&H")),
+    ("🏛️ Wise · patrimonio", "Saldo del conto, scritto a mano", "App Wise → saldo", "🏦 Patrimonio → Wise",
+     "mese", ("foto", "Wise")),
+    ("🛡️ Generali", "**Tutti insieme**: riepiloghi delle polizze vita, prospetto GenerAzione Previdente, riepiloghi "
+     "Lungavita (PDF)", "Area clienti / app Generali → ogni polizza → Riepilogo (PDF)", "🏦 Patrimonio → Generali",
+     "trimestre", ("foto", "Generali")),
+    ("🏢 Arti & Mestieri · valore", "Estratto conto annuale (PDF, arriva in primavera); durante l'anno il valore "
+     "dal sito, scritto a mano", "Sito Anima → Area riservata → Documenti / Posizione",
+     "🏦 Patrimonio → Fondo pensione Arti & Mestieri", "trimestre", ("foto", patrimonio.ISTITUTO_ANIMA)),
+    ("🏢 Arti & Mestieri · contributi", "Export dei movimenti (export-transactions.xlsx): TFR e contributi",
+     "Sito Anima → Area riservata → Movimenti → esporta Excel", "📥 Importa / Esporta → Contributi al fondo pensione",
+     "trimestre", "contributi"),
+    ("🔎 Dettaglio titoli", "Fineco: Portafoglio del dossier principale (portafoglio-export.xls) **e** «financial-"
+     "reporting» del dossier Advice (.xls); Mediobanca: «I miei titoli» (.csv) — **tutti e tre insieme**",
+     "Fineco → Portafoglio → esporta Excel; Fineco → Advice → Financial reporting → Excel; Mediobanca come sopra",
+     "🔄 Flussi e rendimenti → 🔎 Dettaglio per prodotto", "mese", "posizioni"),
+    ("🩺 Rimborsi FASI", "PDF della liquidazione", "Area iscritti FASI / e-mail", "📥 Importa / Esporta → FASI",
+     "quando arrivano", None),
+    ("🧾 Ricevute Generali", "PDF delle quietanze", "E-mail Generali", "📥 Importa / Esporta → ricevute",
+     "quando arrivano", None),
 ]
+LIMITI = {"mese": 40, "trimestre": 100, "anno": 400}
+
+
+def _dove_personalizzato() -> dict:
+    import json
+    try:
+        return json.loads(db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='promemoria_dove'") or "{}")
+    except Exception:
+        return {}
+
+
+def _stato_promemoria() -> list[dict]:
+    """Per ogni voce del promemoria: data dell'ultimo dato presente e stato (ok / da aggiornare / fermo / mai)."""
+    ultimi = {r["nome"]: r["al"] for r in db.leggi(
+        "SELECT m.nome, MAX(p.data) AS al FROM pat_movimenti p JOIN pat_metodi m ON m.id=p.metodo_id GROUP BY m.nome")}
+    foto = {r["nome"]: r["al"] for r in db.leggi(
+        "SELECT i.nome, MAX(v.data) AS al FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id GROUP BY i.nome")}
+    oggi = date.today()
+    dove = _dove_personalizzato()
+    out = []
+    for cosa, file_, scarica, carica, ogni, fonte in PROMEMORIA:
+        if fonte == "posizioni":
+            al = posizioni.ultima_data()
+        elif fonte == "contributi":
+            r = db.leggi("SELECT MAX(data) AS al FROM pat_contributi")
+            al = r[0]["al"] if r else None
+        elif isinstance(fonte, tuple) and fonte[0] == "foto":
+            al = foto.get(fonte[1])
+        elif fonte:
+            date_ = [ultimi[m] for m in fonte if ultimi.get(m)]
+            al = min(date_) if date_ else None      # più fonti: conta la meno aggiornata
+        else:
+            al = "n/a"
+        if al == "n/a":
+            stato = "evento"
+        elif not al:
+            stato = "mai"
+        else:
+            giorni = (oggi - pd.to_datetime(al).date()).days
+            limite = LIMITI.get(ogni, 40)
+            stato = "ok" if giorni <= limite else ("vecchio" if giorni <= 2 * limite else "fermo")
+        out.append({"cosa": cosa, "file": file_, "scarica": dove.get(cosa, scarica), "carica": carica,
+                    "ogni": ogni, "al": None if al in (None, "n/a") else pd.to_datetime(al).date(), "stato": stato})
+    return out
+
+
+def controlli_dati() -> list[str]:
+    """Incoerenze che rendono i numeri non aggiornati o non confrontabili (oltre ai caricamenti scaduti)."""
+    avvisi, oggi = [], date.today()
+    foto = {r["nome"]: pd.to_datetime(r["al"]).date() for r in db.leggi(
+        "SELECT i.nome, MAX(v.data) AS al FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id "
+        "WHERE i.attivo=1 GROUP BY i.nome")}
+    recenti = {k: d for k, d in foto.items() if (oggi - d).days <= 400}
+    if len(recenti) > 1:
+        piu_recente = max(recenti.values())
+        indietro = [f"{k} ({d:%d/%m})" for k, d in sorted(recenti.items(), key=lambda x: x[1])
+                    if (piu_recente - d).days > 20]
+        if indietro:
+            avvisi.append("📸 **Fotografie del patrimonio non allineate**: " + ", ".join(indietro) + f" sono più "
+                          f"vecchie di 20 giorni rispetto all'ultima ({piu_recente:%d/%m}). Flussi e rendimenti le "
+                          "confrontano con movimenti più recenti: aggiornale.")
+    pos = {r["istituto"]: pd.to_datetime(r["d"]).date() for r in db.leggi(
+        "SELECT istituto, MAX(data) AS d FROM pat_posizioni GROUP BY istituto")}
+    for ist, d in pos.items():
+        if ist in foto and abs((foto[ist] - d).days) > 10:
+            avvisi.append(f"🔎 **{ist}**: dettaglio titoli del {d:%d/%m} e patrimonio del {foto[ist]:%d/%m}. "
+                          "Caricali lo stesso giorno, così valori e guadagni coincidono.")
+    try:
+        senza = posizioni.da_patrimonio(set(pos))
+        n = int(senza["valore_carico"].isna().sum()) if not senza.empty else 0
+        if n:
+            avvisi.append(f"✏️ **{n} prodotti senza «versato»** (polizze, fondi pensione…): il loro guadagno non è "
+                          "calcolato. Completa in 🔄 Flussi e rendimenti → 🔎 Dettaglio per prodotto.")
+    except Exception:
+        pass
+    anima = db.leggi("""SELECT MAX(v.data) AS d FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id
+                        WHERE i.nome=? AND v.origine LIKE 'file%'""", (patrimonio.ISTITUTO_ANIMA,))
+    if anima and anima[0]["d"] and (oggi - pd.to_datetime(anima[0]["d"]).date()).days > 430:
+        avvisi.append("🏢 **Arti & Mestieri**: carica l'estratto conto annuale (PDF): aggiorna valore e versato.")
+    if (oggi.month == 12 and oggi.day >= 15) or (oggi.month == 1 and oggi.day <= 20):
+        anno = oggi.year if oggi.month == 12 else oggi.year - 1
+        avvisi.append(f"🎆 **Fotografia di fine anno**: tra il 31/12/{anno} e il 10/01/{anno + 1} carica il patrimonio "
+                      "di tutte le banche e il dettaglio titoli. Sono il punto di partenza per i rendimenti del "
+                      f"{anno + 1}, anche prodotto per prodotto.")
+    return avvisi
+
+
+def avvisi_home() -> int:
+    """Numero di cose da fare, per il riquadro nella pagina iniziale."""
+    try:
+        return sum(1 for r in _stato_promemoria() if r["stato"] in ("vecchio", "fermo", "mai")) + len(controlli_dati())
+    except Exception:
+        return 0
+
+
+def _vai_import() -> None:
+    st.session_state["pat_sezione"] = "📥 Importa / Esporta"
+
+
+def banner_promemoria() -> None:
+    """Riquadro in cima alla pagina: cosa caricare e cosa sistemare."""
+    stati = _stato_promemoria()
+    da_fare = [r for r in stati if r["stato"] in ("vecchio", "fermo", "mai")]
+    avvisi = controlli_dati()
+    if not da_fare and not avvisi:
+        return
+    righe = [f"{'🔴' if r['stato'] in ('fermo', 'mai') else '🟠'} {r['cosa']}"
+             + (f" (fermo al {r['al']:%d/%m})" if r["al"] else " (mai caricato)") for r in da_fare]
+    c = st.columns([6, 1])
+    c[0].warning(f"📋 **{len(da_fare)} caricamenti da fare**" + (f" e **{len(avvisi)} cose da sistemare**"
+                 if avvisi else "") + ": " + " · ".join(righe[:6]) + (" …" if len(righe) > 6 else ""))
+    c[1].button("📋 Apri la lista", on_click=_vai_import, key="pat_banner_vai", width="stretch")
 
 
 def _promemoria() -> None:
-    """Lista dei file da caricare periodicamente, con la data dell'ultimo dato già presente nell'app."""
-    ultimi = {r["nome"]: r["al"] for r in db.leggi(
-        "SELECT m.nome, MAX(p.data) AS al FROM pat_movimenti p JOIN pat_metodi m ON m.id=p.metodo_id GROUP BY m.nome")}
-    try:
-        foto = db.leggi("SELECT i.nome, MAX(v.data) AS al FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id "
-                        "WHERE i.attivo=1 GROUP BY i.nome ORDER BY i.ordine, i.nome")
-    except Exception:
-        foto = []
-    oggi = date.today()
-
-    def stato(giorno, ogni) -> str:
-        if not giorno:
-            return "⚪ mai caricato"
-        g = pd.to_datetime(giorno).date()
-        limite = {"mese": 40, "trimestre": 100, "anno": 400}.get(ogni, 40)
-        pallino = "🟢" if (oggi - g).days <= limite else ("🟠" if (oggi - g).days <= 2 * limite else "🔴")
-        return f"{pallino} fino al {g:%d/%m/%Y}"
-
-    righe = ["| Cosa | File da scaricare | Dove caricarlo | Ogni | Nell'app |", "|---|---|---|---|---|"]
-    for cosa, file_, dove, ogni, fonte in PROMEMORIA:
-        if fonte == "posizioni":
-            stato_ = stato(posizioni.ultima_data(), ogni)
-        elif fonte == "contributi":
-            r = db.leggi("SELECT MAX(data) AS al FROM pat_contributi")
-            stato_ = stato(r[0]["al"] if r else None, "trimestre")
-        elif fonte == "patrimonio":
-            stato_ = "<br>".join(f"{f['nome']}: {stato(f['al'], ogni)}" for f in foto) or "⚪ mai caricato"
-        elif fonte:
-            date_ = [ultimi[m] for m in fonte if ultimi.get(m)]
-            stato_ = stato(min(date_) if date_ else None, ogni)   # più fonti: conta la meno aggiornata
-        else:
-            stato_ = "—"
-        righe.append(f"| **{cosa}** | {file_} | {dove} | {ogni} | {stato_} |")
-    with st.expander("📋 Cosa caricare per avere il quadro aggiornato", expanded=True):
-        st.markdown("\n".join(righe), unsafe_allow_html=True)
-        st.caption("🟢 aggiornato · 🟠 da aggiornare · 🔴 fermo da tempo. I file si possono ricaricare anche se si "
-                   "sovrappongono a quelli già caricati: i movimenti già presenti vengono saltati. Dopo i caricamenti "
-                   "del mese: in 📅 Spese mensili collega i rimborsi alle spese e in 🔍 Controllo estratti verifica "
-                   "che non manchi nulla.")
+    """Lista dei file da caricare periodicamente, con da dove prenderli e la data dell'ultimo dato presente."""
+    stati = _stato_promemoria()
+    pallini = {"ok": "🟢", "vecchio": "🟠", "fermo": "🔴", "mai": "⚪", "evento": "🔔"}
+    st.markdown("### 📋 Cosa caricare per avere il quadro aggiornato")
+    avvisi = controlli_dati()
+    for a in avvisi:
+        st.warning(a)
+    righe = ["| | Cosa | Quale file | Dove lo scarichi | Dove caricarlo | Ogni | Dati fino al |",
+             "|---|---|---|---|---|---|---|"]
+    ordine = {"mai": 0, "fermo": 1, "vecchio": 2, "ok": 3, "evento": 4}
+    for r in sorted(stati, key=lambda r: ordine[r["stato"]]):
+        righe.append(f"| {pallini[r['stato']]} | **{r['cosa']}** | {r['file']} | {r['scarica']} | {r['carica']} | "
+                     f"{r['ogni']} | {r['al']:%d/%m/%Y} |" if r["al"] else
+                     f"| {pallini[r['stato']]} | **{r['cosa']}** | {r['file']} | {r['scarica']} | {r['carica']} | "
+                     f"{r['ogni']} | {'—' if r['stato'] == 'evento' else 'mai'} |")
+    st.markdown("\n".join(righe))
+    st.caption("🟢 aggiornato · 🟠 da aggiornare · 🔴 fermo da tempo · ⚪ mai caricato · 🔔 quando arriva il documento. "
+               "Ricaricare file che si sovrappongono a quelli già caricati è sicuro: i dati già presenti vengono "
+               "saltati o sostituiti. Tutto il resto (rendimenti, guadagni per prodotto, versamenti nei fondi "
+               "pensione e nelle polizze) si aggiorna da solo da questi caricamenti. Dopo i caricamenti del mese: in "
+               "📅 Spese mensili collega i rimborsi alle spese.")
+    with st.expander("✏️ Correggi «Dove lo scarichi» (se il percorso sul sito è diverso)"):
+        import json
+        tab = pd.DataFrame([{"Cosa": r["cosa"], "Dove lo scarichi": r["scarica"]} for r in stati])
+        ed = st.data_editor(tab, hide_index=True, width="stretch", disabled=["Cosa"], key="prom_dove")
+        if st.button("💾 Salva", key="prom_dove_ok"):
+            default = {p[0]: p[2] for p in PROMEMORIA}
+            nuovi = {r["Cosa"]: r["Dove lo scarichi"] for _, r in ed.iterrows()
+                     if r["Dove lo scarichi"] and r["Dove lo scarichi"] != default.get(r["Cosa"])}
+            db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('promemoria_dove', ?)",
+                      (json.dumps(nuovi, ensure_ascii=False),))
+            st.rerun()
 
 
 def sezione_import_export(df: pd.DataFrame) -> None:
@@ -2734,6 +2862,7 @@ def render():
     dfa = per_competenza(df)     # rimborsi collegati alle spese: contano nel mese della spesa
     if not df.empty:
         _kpi(dfa)
+    banner_promemoria()
     if st.session_state.get("pat_sezione") not in (None, *SEZIONI):
         st.session_state.pop("pat_sezione")       # sezione rinominata in un aggiornamento
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="pat_sezione", label_visibility="collapsed")

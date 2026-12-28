@@ -45,6 +45,7 @@ TIPI_FINECO = {"Azione": "Azione", "ETF": "ETF", "Fondo": "Fondo", "Fondo PAC": 
 
 def init_db(conn) -> None:
     conn.executescript(SCHEMA)
+    init_costi(conn)
 
 
 def _num_it(v) -> float | None:
@@ -160,63 +161,163 @@ def ultima_data() -> str | None:
 
 TIPI_VOCE = {"Polizze": "Polizza", "Fondo pensione / TFR": "Fondo pensione", "Fondi e Sicav": "Fondo",
              "Azioni ed ETF": "Azione / ETF", "Obbligazioni": "Obbligazione", "Altro": "Altro"}
-_PREMI = re.compile(r"premi versati\s*([\d.]+,\d{2})", re.I)
+_VERSATO = re.compile(r"(?:premi )?versat[oi]\s*([\d.]+,\d{2})", re.I)
+GRUPPO_PREVIDENZA = ("Polizze", "Fondo pensione / TFR")
 
 
-def da_patrimonio(con_file: set) -> pd.DataFrame:
+def init_costi(conn) -> None:
+    colonne = {r[1] for r in conn.execute("PRAGMA table_info(pat_costi)")}
+    if "data" not in colonne:
+        conn.execute("ALTER TABLE pat_costi ADD COLUMN data TEXT")
+    if "codice" not in colonne:
+        conn.execute("ALTER TABLE pat_costi ADD COLUMN codice TEXT")
+
+
+def _versato_da_documenti(v: pd.DataFrame) -> dict:
+    """(istituto, chiave) -> (versato, data) dall'ultimo documento che lo riporta (riepiloghi Generali, prospetti
+    del fondo pensione…), anche se l'ultima fotografia è stata inserita a mano."""
+    x = v[v["dettaglio"].fillna("").map(lambda d: bool(_VERSATO.search(d)))].copy()
+    if x.empty:
+        return {}
+    x["versato"] = x["dettaglio"].map(lambda d: _num_it(_VERSATO.search(d).group(1)))
+    g = x.groupby(["istituto", "chiave", "data"], as_index=False)["versato"].sum().sort_values("data")
+    return {(r.istituto, r.chiave): (float(r.versato), r.data.date()) for r in g.itertuples()}
+
+
+def _flussi_dopo(ist: str, voce: str, codice: str | None, unico: bool, dopo: date, flussi: pd.DataFrame | None,
+                 contributi: pd.DataFrame) -> float:
+    """Versamenti nel prodotto successivi alla data del valore noto: contributi in busta paga, premi pagati,
+    acquisti meno vendite. Senza codice si attribuiscono solo se il prodotto è l'unico del suo genere
+    nell'istituto (es. l'unico fondo pensione)."""
+    tot = 0.0
+    previdenza = voce in GRUPPO_PREVIDENZA
+    if previdenza and unico and not contributi.empty:
+        c = contributi[(contributi["istituto"] == ist) & (contributi["data"] > pd.Timestamp(dopo))]
+        tot += float(c["importo"].sum())
+    if flussi is None or flussi.empty or not (codice or unico):
+        return tot
+    m = flussi[(flussi["ist"] == ist) & (flussi["data"] > pd.Timestamp(dopo))]
+    if codice:
+        m = m[m["descrizione"].fillna("").str.upper().str.contains(re.escape(codice.upper()))]
+    if previdenza:
+        tot += float(m[m["categoria"] == "Polizze vita e previdenza"]["importo"].sum())
+    else:
+        tot += float(m[m["tipo"] == "Investimento"]["importo"].sum())
+        tot -= float(m[m["categoria"] == "Disinvestimenti"]["importo"].sum())
+    return tot
+
+
+def da_patrimonio(con_file: set, flussi: pd.DataFrame | None = None) -> pd.DataFrame:
     """Prodotti presi dalle fotografie del patrimonio (🏦 Patrimonio) per ciò che i file delle posizioni non
     coprono: le banche e compagnie senza file (Generali, K&H, Arti & Mestieri…) e, per tutte, polizze e fondi
-    pensione. Un prodotto diviso in comparti diventa una riga sola."""
+    pensione. Un prodotto diviso in comparti diventa una riga sola.
+    Costo = ultimo «versato» noto (dai documenti o scritto da te, il più recente) + i versamenti successivi che
+    l'app conosce: così basta scriverlo una volta."""
     v = patrimonio.valori_df()
     if v.empty:
         return pd.DataFrame()
+    v = v[v["voce"] != "Liquidità"].copy()
+    v["chiave"] = [patrimonio._chiave_prodotto(d) or voce for d, voce in zip(v["dettaglio"], v["voce"])]
+    documenti = _versato_da_documenti(v)
     ultime = v.groupby("istituto")["data"].transform("max")
-    v = v[(v["data"] == ultime) & (v["voce"] != "Liquidità")]
-    v = v[~v["istituto"].isin(con_file) | v["voce"].isin(["Polizze", "Fondo pensione / TFR"])].copy()
+    v = v[(v["data"] == ultime)]
+    v = v[~v["istituto"].isin(con_file) | v["voce"].isin(GRUPPO_PREVIDENZA)].copy()
     if v.empty:
         return pd.DataFrame()
-    v["chiave"] = [patrimonio._chiave_prodotto(d) or voce for d, voce in zip(v["dettaglio"], v["voce"])]
     v["nome"] = v["dettaglio"].fillna(v["voce"]).astype(str).str.split(" · ").str[0] \
         .str.replace(r"\s*\(dal tuo Excel\)", "", regex=True).str.strip()
-    v["premi"] = v["dettaglio"].fillna("").map(lambda d: _num_it(m.group(1)) if (m := _PREMI.search(d)) else None)
     g = v.groupby(["istituto", "chiave"], as_index=False).agg(
-        prodotto=("nome", "first"), voce=("voce", "first"), data=("data", "max"),
-        valore_mercato=("valore", "sum"), premi=("premi", "sum"))
-    manuali = {(r["istituto"], r["chiave"]): r["costo"] for r in db.leggi("SELECT * FROM pat_costi")}
-    g["valore_carico"] = [manuali.get((i, k), p if p else None)
-                          for i, k, p in zip(g["istituto"], g["chiave"], g["premi"])]
+        prodotto=("nome", "first"), voce=("voce", "first"), data=("data", "max"), valore_mercato=("valore", "sum"))
+    g["gruppo"] = g["voce"].isin(GRUPPO_PREVIDENZA)
+    quanti = g.groupby(["istituto", "gruppo"])["chiave"].transform("size")
+    manuali = {(r["istituto"], r["chiave"]): r for r in db.leggi("SELECT * FROM pat_costi")}
+    contributi = pd.DataFrame(db.leggi("SELECT istituto, data, importo FROM pat_contributi")) \
+        if db.leggi("SELECT name FROM sqlite_master WHERE name='pat_contributi'") else pd.DataFrame()
+    if not contributi.empty:
+        contributi["data"] = pd.to_datetime(contributi["data"])
+    basi, costi, codici = [], [], []
+    for r, n in zip(g.itertuples(), quanti):
+        k = (r.istituto, r.chiave)
+        candidati = []
+        if k in documenti:
+            candidati.append((documenti[k][1], documenti[k][0], "documento"))
+        if k in manuali and manuali[k]["costo"] is not None:
+            m = manuali[k]
+            candidati.append((pd.to_datetime(m["data"]).date() if m["data"] else date.today(), m["costo"],
+                              "a mano"))
+        codice = manuali[k]["codice"] if k in manuali else None
+        codici.append(codice)
+        if not candidati:
+            basi.append(None)
+            costi.append(None)
+            continue
+        quando, base, fonte = max(candidati, key=lambda c: c[0])
+        basi.append((base, quando, fonte))
+        costi.append(base + _flussi_dopo(r.istituto, r.voce, codice, n == 1, quando, flussi, contributi))
+    g["valore_carico"] = costi
+    g["base"] = basi
+    g["codice"] = codici
     g["tipo"] = g["voce"].map(lambda x: TIPI_VOCE.get(x, x))
     g["isin"] = None
     g["data"] = g["data"].dt.strftime("%Y-%m-%d")
-    return g[["istituto", "chiave", "prodotto", "isin", "tipo", "data", "valore_carico", "valore_mercato"]]
+    return g[["istituto", "chiave", "prodotto", "isin", "tipo", "data", "valore_carico", "valore_mercato", "base",
+              "codice"]]
 
 
 def _costi_manuali(altri: pd.DataFrame) -> None:
     if altri.empty:
         return
-    with st.expander("✏️ Quanto hai versato nei prodotti senza prezzo di carico (polizze, fondi pensione, K&H…)"):
-        st.caption("Per questi prodotti le banche non danno il costo: scrivi qui quanto hai versato in tutto (lo trovi "
-                   "nell'estratto annuale della polizza o del fondo pensione, o nei tuoi acquisti). Per le polizze "
-                   "Generali lo leggo già dai riepiloghi (premi versati). Lascia vuoto se non lo sai: il prodotto "
-                   "resta nell'elenco ma senza guadagno.")
-        tab = altri[["istituto", "chiave", "prodotto", "valore_mercato", "valore_carico"]].rename(columns={
-            "istituto": "Istituto", "prodotto": "Prodotto", "valore_mercato": "Valore oggi",
-            "valore_carico": "Versato in tutto"})
+    mancano = int(altri["valore_carico"].isna().sum())
+    with st.expander("✏️ Quanto hai versato nei prodotti senza prezzo di carico (polizze, fondi pensione, K&H…)"
+                     + (f" · ⚠️ {mancano} da completare" if mancano else " · ✅ completo"), expanded=bool(mancano)):
+        st.caption("Le banche non danno il costo di questi prodotti. **Basta scriverlo una volta**: da quella data "
+                   "l'app aggiunge da sola i versamenti successivi che conosce (TFR e contributi caricati da Anima, "
+                   "premi pagati dal conto, acquisti e vendite). Per le polizze e il fondo pensione Generali il "
+                   "versato si legge già dai documenti, e si aggiorna ogni volta che li carichi. "
+                   "**Riconosci versamenti**: serve solo se in un istituto ci sono più prodotti dello stesso tipo "
+                   "(es. due fondi K&H): scrivi una parola che compare nella descrizione dei relativi movimenti "
+                   "(es. il numero di polizza o il nome del fondo).")
+        tab = pd.DataFrame({
+            "Istituto": altri["istituto"], "chiave": altri["chiave"], "Prodotto": altri["prodotto"],
+            "Valore oggi": altri["valore_mercato"],
+            "Versato in tutto": [b[0] if b else None for b in altri["base"]],
+            "Al": [f"{b[1]:%d/%m/%Y} ({b[2]})" if b else "" for b in altri["base"]],
+            "Costo oggi": altri["valore_carico"],
+            "Riconosci versamenti": altri["codice"].fillna("")})
         ed = st.data_editor(tab, hide_index=True, width="stretch", key="ppos_costi",
-                            column_order=["Istituto", "Prodotto", "Valore oggi", "Versato in tutto"],
-                            disabled=["Istituto", "Prodotto", "Valore oggi"],
+                            column_order=["Istituto", "Prodotto", "Valore oggi", "Versato in tutto", "Al",
+                                          "Costo oggi", "Riconosci versamenti"],
+                            disabled=["Istituto", "Prodotto", "Valore oggi", "Al", "Costo oggi"],
                             column_config={"Valore oggi": st.column_config.NumberColumn(format="euro"),
-                                           "Versato in tutto": st.column_config.NumberColumn(format="euro",
-                                                                                             min_value=0)})
+                                           "Versato in tutto": st.column_config.NumberColumn(
+                                               format="euro", min_value=0,
+                                               help="Totale versato fino a oggi (o fino alla data del documento)"),
+                                           "Costo oggi": st.column_config.NumberColumn(
+                                               format="euro", help="Versato + versamenti successivi registrati")})
         if st.button("💾 Salva i versamenti", key="ppos_costi_ok"):
+            oggi = date.today().isoformat()
             with db.connessione() as conn:
-                for _, r in ed.iterrows():
-                    costo = r["Versato in tutto"]
-                    if costo is None or pd.isna(costo):
-                        conn.execute("DELETE FROM pat_costi WHERE istituto=? AND chiave=?", (r["Istituto"], r["chiave"]))
-                    else:
-                        conn.execute("INSERT OR REPLACE INTO pat_costi (istituto, chiave, costo) VALUES (?,?,?)",
-                                     (r["Istituto"], r["chiave"], float(costo)))
+                for (_, r), (_, o) in zip(ed.iterrows(), tab.iterrows()):
+                    nuovo, vecchio = r["Versato in tutto"], o["Versato in tutto"]
+                    cambiato = not ((pd.isna(nuovo) and pd.isna(vecchio)) or
+                                    (not pd.isna(nuovo) and not pd.isna(vecchio) and abs(nuovo - vecchio) < 0.005))
+                    codice = (r["Riconosci versamenti"] or "").strip() or None
+                    gia = conn.execute("SELECT costo, data FROM pat_costi WHERE istituto=? AND chiave=?",
+                                       (r["Istituto"], r["chiave"])).fetchone()
+                    if cambiato:
+                        if pd.isna(nuovo):
+                            conn.execute("DELETE FROM pat_costi WHERE istituto=? AND chiave=?",
+                                         (r["Istituto"], r["chiave"]))
+                            continue
+                        conn.execute("INSERT OR REPLACE INTO pat_costi (istituto, chiave, costo, data, codice) "
+                                     "VALUES (?,?,?,?,?)", (r["Istituto"], r["chiave"], float(nuovo), oggi, codice))
+                    elif codice != (o["Riconosci versamenti"] or None):
+                        if gia:
+                            conn.execute("UPDATE pat_costi SET codice=? WHERE istituto=? AND chiave=?",
+                                         (codice, r["Istituto"], r["chiave"]))
+                        else:
+                            conn.execute("INSERT INTO pat_costi (istituto, chiave, costo, data, codice) "
+                                         "VALUES (?,?,NULL,NULL,?)", (r["Istituto"], r["chiave"], codice))
             st.rerun()
 
 
@@ -256,7 +357,7 @@ def _carica() -> None:
         st.rerun()
 
 
-def sezione_dettaglio() -> None:
+def sezione_dettaglio(flussi: pd.DataFrame | None = None) -> None:
     """Sottosezione: guadagno o perdita di ogni prodotto rispetto al prezzo di carico."""
     st.caption("Per ogni titolo, fondo, ETF o certificato: **quanto hai pagato** (prezzo medio di carico, compresi "
                "tutti i versamenti dei piani di accumulo) e **quanto vale oggi**, come li calcolano le banche. È il "
@@ -265,7 +366,7 @@ def sezione_dettaglio() -> None:
     with st.expander("⬆️ Carica le posizioni aggiornate"):
         _carica()
     pos = ultime_posizioni()
-    altri = da_patrimonio(set(pos["istituto"]) if not pos.empty else set())
+    altri = da_patrimonio(set(pos["istituto"]) if not pos.empty else set(), flussi)
     if not pos.empty:
         pos["chiave"] = pos["isin"].where(pos["isin"].notna() & (pos["isin"].astype(str).str.len() > 5),
                                           pos["prodotto"])
