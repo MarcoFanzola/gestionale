@@ -2386,8 +2386,10 @@ PROMEMORIA = [
      "K&H e-bank → Számlák → Számlatörténet → export", "🔍 Controllo estratti", "mese", ("Carta K&H", "Conto K&H")),
     ("🌍 Wise · movimenti", "Transaction history (.csv)", "Wise → Estratti conto → esporta CSV",
      "🔍 Controllo estratti", "mese", ("Carta Wise",)),
-    ("🏛️ Fineco · patrimonio", "Patrimonio totale (.xls): conto, titoli e P-Plan",
-     "Sito Fineco → Portafoglio → Patrimonio → Excel", "🏦 Patrimonio → Fineco", "mese", ("foto", "Fineco")),
+    ("🏛️ Fineco · patrimonio", "**Tutti e tre insieme**: Patrimonio totale (.xls, conto e P-Plan), Portafoglio del "
+     "dossier principale (portafoglio-export.xls) e «financial-reporting» del dossier Advice (.xls)",
+     "Fineco → Portafoglio → Patrimonio → Excel; Fineco → Portafoglio → esporta Excel; Fineco → Advice → "
+     "Financial reporting → Excel", "🏦 Patrimonio → Fineco", "mese", ("foto", "Fineco")),
     ("🏛️ Mediobanca · patrimonio", "«I miei titoli» (.csv) **+ saldo del conto scritto a mano** nella riga Liquidità",
      "Sito Mediobanca Premier → Investimenti → I miei titoli → CSV", "🏦 Patrimonio → Mediobanca Premier", "mese",
      ("foto", "Mediobanca Premier")),
@@ -2404,10 +2406,6 @@ PROMEMORIA = [
     ("🏢 Arti & Mestieri · contributi", "Export dei movimenti (export-transactions.xlsx): TFR e contributi",
      "Sito Anima → Area riservata → Movimenti → esporta Excel", "📥 Importa / Esporta → Contributi al fondo pensione",
      "trimestre", "contributi"),
-    ("🔎 Dettaglio titoli", "Fineco: Portafoglio del dossier principale (portafoglio-export.xls) **e** «financial-"
-     "reporting» del dossier Advice (.xls); Mediobanca: «I miei titoli» (.csv) — **tutti e tre insieme**",
-     "Fineco → Portafoglio → esporta Excel; Fineco → Advice → Financial reporting → Excel; Mediobanca come sopra",
-     "🔄 Flussi e rendimenti → 🔎 Dettaglio per prodotto", "mese", "posizioni"),
     ("🩺 Rimborsi FASI", "PDF della liquidazione", "Area iscritti FASI / e-mail", "📥 Importa / Esporta → FASI",
      "quando arrivano", None),
     ("🧾 Ricevute Generali", "PDF delle quietanze", "E-mail Generali", "📥 Importa / Esporta → ricevute",

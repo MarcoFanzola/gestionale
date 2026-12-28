@@ -233,6 +233,22 @@ def leggi_mediobanca_titoli(file, nome_file: str = "") -> dict:
                       "Liquidità."}
 
 
+TITOLI = ("Azioni ed ETF", "Obbligazioni", "Fondi e Sicav")
+_TIPO_A_VOCE = {"Azione": "Azioni ed ETF", "ETF": "Azioni ed ETF", "Certificato": "Azioni ed ETF",
+                "Obbligazione": "Obbligazioni"}
+
+
+def _voci_da_posizioni(pos: pd.DataFrame) -> list[tuple]:
+    """Posizioni titolo per titolo (export Fineco) come voci del patrimonio."""
+    voci = []
+    for r in pos.itertuples():
+        nome = str(r.prodotto).strip() + (" (PAC)" if r.tipo == "Fondo (PAC)" else "")
+        isin = r.isin if isinstance(r.isin, str) and len(r.isin) > 5 else None
+        voci.append((_TIPO_A_VOCE.get(r.tipo, "Fondi e Sicav"), f"{nome} · {isin}" if isin else nome,
+                     float(r.valore_mercato or 0), "EUR", {}))
+    return voci
+
+
 _IMPORTO = re.compile(r"(?<![\d.])(-?\d{1,3}(?: \d{3})*\.\d{2}) ([A-Z]{3})\b")
 
 
@@ -407,12 +423,32 @@ def leggi_file_patrimonio(file, nome_file: str) -> dict:
         else:
             dati = leggi_kh_pdf(file, nome_file)
     elif nome_file.lower().endswith(".csv"):
+        from modules import _pat_posizioni as posizioni
         dati = leggi_mediobanca_titoli(file, nome_file)
         dati["completo"] = True        # tutto il portafoglio: ciò che manca è stato venduto
+        file.seek(0)
+        dati["posizioni"] = posizioni.leggi_mediobanca_posizioni(file)   # costo e guadagno per prodotto
     else:
-        dati = leggi_fineco(file, nome_file)
-        dati["istituto"] = "Fineco"
-        dati["completo"] = True
+        from modules import _pat_posizioni as posizioni
+        pos = None
+        file.seek(0)
+        if "Posizioni Aperte" in pd.ExcelFile(file).sheet_names:      # «financial-reporting» (dossier Advice)
+            file.seek(0)
+            pos = posizioni.leggi_fineco_reporting(file)
+        else:
+            file.seek(0)
+            try:                                                          # «portafoglio-export» (titolo per titolo)
+                pos = posizioni.leggi_fineco_portafoglio(file)
+            except (StopIteration, KeyError, ValueError):
+                pos = None
+        file.seek(0)
+        if pos is not None:
+            dati = {"data": date.today(), "voci": _voci_da_posizioni(pos), "totale_banca": None,
+                    "istituto": "Fineco", "posizioni": pos, "titoli": True}
+        else:
+            dati = leggi_fineco(file, nome_file)
+            dati["istituto"] = "Fineco"
+            dati["completo"] = True
     dati["voci"] = [_normalizza(v) for v in dati["voci"]]
     return dati
 
@@ -454,9 +490,45 @@ def mantieni_precedenti(istituto: str, voci: list[tuple]) -> tuple[list[tuple], 
     return voci + tenute, nomi
 
 
+def _unisci_titoli_fineco(letti: list[dict]) -> tuple[list[dict], str | None]:
+    """Fineco: i file titolo per titolo (portafoglio, financial-reporting) prendono il posto dei totali per dossier
+    del file *Patrimonio totale*, da cui restano conto, P-Plan e operazioni in corso. Senza *Patrimonio totale*
+    conto e P-Plan si riprendono dall'ultimo aggiornamento."""
+    titoli = [x for x in letti if x.get("titoli")]
+    if not titoli:
+        return letti, None
+    totali = [x for x in letti if not x.get("titoli")]
+    somma_titoli = sum(v[2] for x in titoli for v in x["voci"])
+    if totali:
+        base = totali[0]
+        aggregati = [v for v in base["voci"] if v[0] in TITOLI]
+        resto = [v for v in base["voci"] if v[0] not in TITOLI]
+        diff = somma_titoli - sum(v[2] or 0 for v in aggregati)
+        avviso = (f"Titoli presi dai file titolo per titolo ({_euro(somma_titoli)}) al posto dei totali per dossier "
+                  f"del *Patrimonio totale*" + (f" (differenza {_euro(diff)}: i file hanno date o prezzi diversi)"
+                                                 if abs(diff) > 1 else ", che coincidono") + ".")
+        totale_banca = base["totale_banca"]
+    else:
+        resto = [v for v in voci_ultima_fotografia("Fineco") if v[0] not in TITOLI]
+        avviso = ("Conto, P-Plan e altre voci senza titoli sono ripresi dall'ultimo aggiornamento Fineco: per "
+                  "aggiornarli carica insieme anche il *Patrimonio totale*.")
+        totale_banca = None
+    unito = {"data": max(x["data"] for x in letti), "istituto": "Fineco", "completo": True,
+             "voci": [_normalizza(v) for v in resto] + [v for x in titoli for v in x["voci"]],
+             "totale_banca": totale_banca, "posizioni": pd.concat([x["posizioni"] for x in titoli],
+                                                                   ignore_index=True)}
+    if len(titoli) == 1:
+        avviso += (" Hai caricato un solo file titolo per titolo: se hai due dossier (principale e Advice), "
+                   "caricali **insieme**, altrimenti i titoli dell'altro spariscono da questa fotografia.")
+    return [unito], avviso
+
+
 def leggi_files_patrimonio(files) -> dict:
     """Più file dello stesso istituto (es. K&H: conto EUR + conto HUF + titoli) diventano un solo aggiornamento."""
     letti = [leggi_file_patrimonio(f, f.name) for f in files]
+    avviso_titoli = None
+    if {x["istituto"] for x in letti} == {"Fineco"}:
+        letti, avviso_titoli = _unisci_titoli_fineco(letti)
     istituti_letti = {x["istituto"] for x in letti}
     if len(istituti_letti) > 1:
         raise ValueError("I file sono di istituti diversi (" + ", ".join(sorted(istituti_letti)) +
@@ -464,7 +536,11 @@ def leggi_files_patrimonio(files) -> dict:
     unito = {"data": max(x["data"] for x in letti), "voci": [v for x in letti for v in x["voci"]],
              "totale_banca": letti[0]["totale_banca"] if len(letti) == 1 else None,
              "istituto": letti[0]["istituto"], "completo": any(x.get("completo") for x in letti),
-             "avviso": " ".join(x["avviso"] for x in letti if x.get("avviso")) or None}
+             "avviso": " ".join([x["avviso"] for x in letti if x.get("avviso")] +
+                                ([avviso_titoli] if avviso_titoli else [])) or None,
+             "posizioni": (pd.concat([x["posizioni"] for x in letti if x.get("posizioni") is not None],
+                                     ignore_index=True)
+                           if any(x.get("posizioni") is not None for x in letti) else None)}
     date_diverse = sorted({x["data"] for x in letti})
     if len(date_diverse) > 1:
         unito["avviso"] = ((unito["avviso"] or "") + " I file hanno date diverse (" +
@@ -658,6 +734,64 @@ def _tabella_istituti(tab: pd.DataFrame, date_agg: pd.Series) -> str:
     <tbody>{"".join(righe)}</tbody></table></div>"""
 
 
+def _tabella_raggruppata(x: pd.DataFrame, chiave: str, it, aperto: bool) -> str:
+    """Tabella in stile Excel: una riga di totale per istituto con ➕/➖ per mostrare o nascondere i prodotti."""
+    import html as h
+    sigla = re.sub(r"\W", "", chiave)[:12] or "c"
+    colonne = ["Quote", "Valore quota", "Controvalore €", "Riscatto €", "Nel patrimonio €", "Differenza €",
+               "Aggiornato al"]
+    stile = f"""<style>
+      .tg-{sigla} {{ overflow-x: auto; }}
+      .tg-{sigla} table {{ border-collapse: collapse; width: 100%; font-size: .9rem; }}
+      .tg-{sigla} th {{ text-align: left; font-weight: 500; color: #6b6b6b; padding: .45rem .6rem;
+                       border-bottom: 1px solid #e6e6e6; white-space: nowrap; background: #fafafa; }}
+      .tg-{sigla} td {{ padding: .4rem .6rem; border-bottom: 1px solid #f0f0f0; white-space: nowrap; }}
+      .tg-{sigla} td.n, .tg-{sigla} th.n {{ text-align: right; }}
+      .tg-{sigla} tr.gr td {{ background: #f6f1f3; font-weight: 600; color: #1b2440; }}
+      .tg-{sigla} tr.gr label {{ cursor: pointer; display: inline-flex; gap: .45rem; align-items: center; }}
+      .tg-{sigla} .segno {{ display: inline-block; width: 1.1rem; height: 1.1rem; line-height: 1rem; text-align: center;
+                           border: 1px solid #7B1E3A; border-radius: .25rem; color: #7B1E3A; font-weight: 700; }}
+      .tg-{sigla} tr.pr td:first-child {{ padding-left: 2.1rem; white-space: normal; min-width: 18rem; }}
+      .tg-{sigla} tr.pr.rosso td.r {{ background: #fde2e1; color: #8a1c1c; }}
+      .tg-{sigla} input {{ display: none; }}
+      .tg-{sigla} .meno {{ display: none; }}
+    """
+    righe, regole = [], []
+    for k, (ist, g) in enumerate(x.groupby("istituto", sort=True)):
+        gid = f"{sigla}g{k}"
+        regole.append(f"#{gid}:checked ~ table tr.{gid} {{ display: table-row; }} "
+                      f"#{gid}:checked ~ table label[for={gid}] .piu {{ display: none; }} "
+                      f"#{gid}:checked ~ table label[for={gid}] .meno {{ display: inline; }} "
+                      f".tg-{sigla} tr.{gid} {{ display: none; }}")
+        diff = g["differenza"].sum(min_count=1)
+        righe.append((gid, f"<tr class='gr'><td><label for='{gid}'><span class='segno'><span class='piu'>+</span>"
+                           f"<span class='meno'>−</span></span>{h.escape(ist)} "
+                           f"<span style='font-weight:400;color:#6b6b6b'>({len(g)})</span></label></td>"
+                           f"<td class='n'></td><td class='n'></td><td class='n'>{it(g['controvalore'].sum())}</td>"
+                           f"<td class='n'>{it(g['riscatto'].sum(min_count=1))}</td>"
+                           f"<td class='n'>{it(g['valore'].sum())}</td><td class='n'>{it(diff)}</td>"
+                           f"<td>{g['data'].max():%d/%m/%Y}</td></tr>"))
+        for r in g.itertuples():
+            vq = it(r.prezzo, 6) + ("" if pd.isna(r.prezzo) or (r.valuta_prezzo or "EUR") == "EUR"
+                                    else f" {r.valuta_prezzo}")
+            rosso = " rosso" if not pd.isna(r.differenza) else ""
+            righe.append((gid, f"<tr class='pr {gid}{rosso}'><td>{h.escape(str(r.dettaglio or ''))}</td>"
+                               f"<td class='n'>{it(r.quote, 6)}</td><td class='n'>{vq}</td>"
+                               f"<td class='n'>{it(r.controvalore)}</td><td class='n r'>{it(r.riscatto)}</td>"
+                               f"<td class='n r'>{it(r.valore)}</td><td class='n r'>{it(r.differenza)}</td>"
+                               f"<td>{r.data:%d/%m/%Y}</td></tr>"))
+    gruppi = list(dict.fromkeys(g for g, _ in righe))
+    inputs = "".join(f"<input type='checkbox' id='{g}'{' checked' if aperto else ''}>" for g in gruppi)
+    testa = "<tr><th>Prodotto</th>" + "".join(f"<th class='n'>{c}</th>" if c != "Aggiornato al" else f"<th>{c}</th>"
+                                              for c in colonne) + "</tr>"
+    corpo = "".join(r for _, r in righe)
+    totale = (f"<tr class='gr'><td>Totale</td><td></td><td></td><td class='n'>{it(x['controvalore'].sum())}</td>"
+              f"<td class='n'>{it(x['riscatto'].sum(min_count=1))}</td><td class='n'>{it(x['valore'].sum())}</td>"
+              f"<td class='n'>{it(x['differenza'].sum(min_count=1))}</td><td></td></tr>")
+    return (stile + " ".join(regole) + "</style>" + f"<div class='tg-{sigla}'>{inputs}<table>{testa}{corpo}"
+            f"{totale}</table></div>")
+
+
 def _prodotti(u: pd.DataFrame) -> None:
     """Dettaglio dei singoli prodotti per categoria, con quote, valore quota e riscatto."""
     st.markdown("##### 📦 Dettaglio prodotti")
@@ -685,26 +819,9 @@ def _prodotti(u: pd.DataFrame) -> None:
     x = x.copy()
     for k in ("quote", "prezzo", "riscatto", "differenza"):
         x[k] = pd.to_numeric(x[k], errors="coerce")
-    tab = pd.DataFrame({
-        "Prodotto": x["dettaglio"].fillna("").values,
-        "Istituto": x["istituto"].values,
-        "Quote": [it(q, 6) for q in x["quote"]],
-        "Valore quota": [it(p, 6) + ("" if pd.isna(p) or (vp or "EUR") == "EUR" else f" {vp}")
-                         for p, vp in zip(x["prezzo"], x["valuta_prezzo"])],
-        "Controvalore €": [it(v) for v in x["controvalore"]],
-        "Riscatto €": [it(v) for v in x["riscatto"]],
-        "Nel patrimonio €": [it(v) for v in x["valore"]],
-        "Differenza €": [it(v) for v in x["differenza"]],
-        "Aggiornato al": x["data"].dt.strftime("%d/%m/%Y").values})
-    numeriche = ["Quote", "Valore quota", "Controvalore €", "Riscatto €", "Nel patrimonio €", "Differenza €"]
-    stile = (tab.style
-             .set_properties(subset=numeriche, **{"text-align": "right"})
-             .apply(lambda r: ["background-color:#fde2e1;color:#8a1c1c" if r["Differenza €"] and
-                               c in ("Riscatto €", "Differenza €", "Nel patrimonio €") else "" for c in r.index],
-                    axis=1))
-    st.dataframe(stile, hide_index=True, width="stretch",
-                 column_config={"Prodotto": st.column_config.TextColumn("Prodotto", width=320),
-                                "Istituto": st.column_config.TextColumn("Istituto", width=90)})
+    tutto_aperto = st.toggle("Mostra tutti i prodotti", value=False, key=f"pp_aperto_{scelta}",
+                             help="Spento: un totale per istituto, apri con ➕ quelli che ti interessano")
+    st.html(_tabella_raggruppata(x, scelta, it, tutto_aperto))
     ridotti = x[x["differenza"].notna()]
     if len(ridotti):
         st.caption(f"🟥 Per {len(ridotti)} prodotti il valore di riscatto è inferiore al controvalore: nel patrimonio "
@@ -775,7 +892,9 @@ def _aggiorna() -> None:
                              placeholder="es. Fineco, K&H, Wise, Fondo pensione…").strip()
 
     st.caption("Carica i file della banca e i valori si compilano da soli: **Fineco** → *Patrimonio totale* "
-               "(.xls); **Mediobanca Premier** → *I miei titoli* (.csv); **K&H** → estratti PDF del conto in euro, "
+               "(.xls) **insieme** al *Portafoglio* del dossier principale (portafoglio-export.xls) e al "
+               "*financial-reporting* del dossier Advice (.xls): i titoli entrano uno per uno, con costo e guadagno; "
+               "**Mediobanca Premier** → *I miei titoli* (.csv); **K&H** → estratti PDF del conto in euro, "
                "del conto in fiorini e del conto titoli (anche tutti insieme); **Generali** → riepiloghi PDF delle "
                "polizze e prospetto del fondo pensione (anche tutti insieme); **fondo Arti & Mestieri** → prospetto "
                "annuale PDF di Anima. Per gli altri istituti inserisci i "
@@ -880,6 +999,9 @@ def _aggiorna() -> None:
         try:
             salva_fotografia(nome, data_val, voci, f"file {letto['istituto']}" if letto else "manuale",
                              cambi_manuali)
+            if letto and letto.get("posizioni") is not None:      # stessi file → costo e guadagno per prodotto
+                from modules import _pat_posizioni as posizioni
+                posizioni.salva(letto["posizioni"], data_val)
         except ValueError as e:
             st.error(str(e))
             return

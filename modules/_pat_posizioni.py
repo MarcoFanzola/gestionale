@@ -363,8 +363,8 @@ def sezione_dettaglio(flussi: pd.DataFrame | None = None) -> None:
                "tutti i versamenti dei piani di accumulo) e **quanto vale oggi**, come li calcolano le banche. È il "
                "guadagno dall'acquisto, non solo di quest'anno. Le posizioni salvate restano: dal prossimo anno "
                "servono anche per il rendimento di ogni prodotto nell'anno.")
-    with st.expander("⬆️ Carica le posizioni aggiornate"):
-        _carica()
+    st.caption("📥 Le posizioni si aggiornano da sole quando aggiorni in 🏦 Patrimonio **Fineco** (Patrimonio totale + "
+               "Portafoglio + financial-reporting, insieme) e **Mediobanca Premier** (I miei titoli).")
     pos = ultime_posizioni()
     altri = da_patrimonio(set(pos["istituto"]) if not pos.empty else set(), flussi)
     if not pos.empty:
