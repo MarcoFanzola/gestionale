@@ -4,6 +4,7 @@ salvate restano anche per gli anni seguenti (rendimento nell'anno per prodotto).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import date
 
 import altair as alt
@@ -11,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 import database as db
+from modules import _pat_patrimonio as patrimonio
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pat_posizioni (
@@ -28,6 +30,13 @@ CREATE TABLE IF NOT EXISTS pat_posizioni (
     creato         TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS ix_pat_posizioni ON pat_posizioni (istituto, data);
+-- costo (quanto hai versato) dei prodotti per cui le banche non danno il prezzo di carico: polizze, fondi pensione…
+CREATE TABLE IF NOT EXISTS pat_costi (
+    istituto TEXT NOT NULL,
+    chiave   TEXT NOT NULL,
+    costo    REAL,
+    PRIMARY KEY (istituto, chiave)
+);
 """
 
 TIPI_FINECO = {"Azione": "Azione", "ETF": "ETF", "Fondo": "Fondo", "Fondo PAC": "Fondo (PAC)",
@@ -149,6 +158,68 @@ def ultima_data() -> str | None:
     return r[0]["d"] if r else None
 
 
+TIPI_VOCE = {"Polizze": "Polizza", "Fondo pensione / TFR": "Fondo pensione", "Fondi e Sicav": "Fondo",
+             "Azioni ed ETF": "Azione / ETF", "Obbligazioni": "Obbligazione", "Altro": "Altro"}
+_PREMI = re.compile(r"premi versati\s*([\d.]+,\d{2})", re.I)
+
+
+def da_patrimonio(con_file: set) -> pd.DataFrame:
+    """Prodotti presi dalle fotografie del patrimonio (🏦 Patrimonio) per ciò che i file delle posizioni non
+    coprono: le banche e compagnie senza file (Generali, K&H, Arti & Mestieri…) e, per tutte, polizze e fondi
+    pensione. Un prodotto diviso in comparti diventa una riga sola."""
+    v = patrimonio.valori_df()
+    if v.empty:
+        return pd.DataFrame()
+    ultime = v.groupby("istituto")["data"].transform("max")
+    v = v[(v["data"] == ultime) & (v["voce"] != "Liquidità")]
+    v = v[~v["istituto"].isin(con_file) | v["voce"].isin(["Polizze", "Fondo pensione / TFR"])].copy()
+    if v.empty:
+        return pd.DataFrame()
+    v["chiave"] = [patrimonio._chiave_prodotto(d) or voce for d, voce in zip(v["dettaglio"], v["voce"])]
+    v["nome"] = v["dettaglio"].fillna(v["voce"]).astype(str).str.split(" · ").str[0] \
+        .str.replace(r"\s*\(dal tuo Excel\)", "", regex=True).str.strip()
+    v["premi"] = v["dettaglio"].fillna("").map(lambda d: _num_it(m.group(1)) if (m := _PREMI.search(d)) else None)
+    g = v.groupby(["istituto", "chiave"], as_index=False).agg(
+        prodotto=("nome", "first"), voce=("voce", "first"), data=("data", "max"),
+        valore_mercato=("valore", "sum"), premi=("premi", "sum"))
+    manuali = {(r["istituto"], r["chiave"]): r["costo"] for r in db.leggi("SELECT * FROM pat_costi")}
+    g["valore_carico"] = [manuali.get((i, k), p if p else None)
+                          for i, k, p in zip(g["istituto"], g["chiave"], g["premi"])]
+    g["tipo"] = g["voce"].map(lambda x: TIPI_VOCE.get(x, x))
+    g["isin"] = None
+    g["data"] = g["data"].dt.strftime("%Y-%m-%d")
+    return g[["istituto", "chiave", "prodotto", "isin", "tipo", "data", "valore_carico", "valore_mercato"]]
+
+
+def _costi_manuali(altri: pd.DataFrame) -> None:
+    if altri.empty:
+        return
+    with st.expander("✏️ Quanto hai versato nei prodotti senza prezzo di carico (polizze, fondi pensione, K&H…)"):
+        st.caption("Per questi prodotti le banche non danno il costo: scrivi qui quanto hai versato in tutto (lo trovi "
+                   "nell'estratto annuale della polizza o del fondo pensione, o nei tuoi acquisti). Per le polizze "
+                   "Generali lo leggo già dai riepiloghi (premi versati). Lascia vuoto se non lo sai: il prodotto "
+                   "resta nell'elenco ma senza guadagno.")
+        tab = altri[["istituto", "chiave", "prodotto", "valore_mercato", "valore_carico"]].rename(columns={
+            "istituto": "Istituto", "prodotto": "Prodotto", "valore_mercato": "Valore oggi",
+            "valore_carico": "Versato in tutto"})
+        ed = st.data_editor(tab, hide_index=True, width="stretch", key="ppos_costi",
+                            column_order=["Istituto", "Prodotto", "Valore oggi", "Versato in tutto"],
+                            disabled=["Istituto", "Prodotto", "Valore oggi"],
+                            column_config={"Valore oggi": st.column_config.NumberColumn(format="euro"),
+                                           "Versato in tutto": st.column_config.NumberColumn(format="euro",
+                                                                                             min_value=0)})
+        if st.button("💾 Salva i versamenti", key="ppos_costi_ok"):
+            with db.connessione() as conn:
+                for _, r in ed.iterrows():
+                    costo = r["Versato in tutto"]
+                    if costo is None or pd.isna(costo):
+                        conn.execute("DELETE FROM pat_costi WHERE istituto=? AND chiave=?", (r["Istituto"], r["chiave"]))
+                    else:
+                        conn.execute("INSERT OR REPLACE INTO pat_costi (istituto, chiave, costo) VALUES (?,?,?)",
+                                     (r["Istituto"], r["chiave"], float(costo)))
+            st.rerun()
+
+
 def _euro(x) -> str:
     if x is None or pd.isna(x):
         return ""
@@ -194,9 +265,16 @@ def sezione_dettaglio() -> None:
     with st.expander("⬆️ Carica le posizioni aggiornate"):
         _carica()
     pos = ultime_posizioni()
+    altri = da_patrimonio(set(pos["istituto"]) if not pos.empty else set())
+    if not pos.empty:
+        pos["chiave"] = pos["isin"].where(pos["isin"].notna() & (pos["isin"].astype(str).str.len() > 5),
+                                          pos["prodotto"])
+    pos = pd.concat([d for d in (pos, altri) if not d.empty], ignore_index=True) if not (pos.empty and altri.empty) \
+        else pd.DataFrame()
     if pos.empty:
         st.info("Carica l'export del portafoglio Fineco e «I miei titoli» Mediobanca per vedere il dettaglio.")
         return
+    _costi_manuali(altri)
     istituti = sorted(pos["istituto"].unique())
     c = st.columns([2, 2, 1])
     scelti = c[0].multiselect("Istituto", istituti, default=istituti, key="ppos_ist")
@@ -207,27 +285,29 @@ def sezione_dettaglio() -> None:
     x = pos[pos["istituto"].isin(scelti) & pos["tipo"].isin(tipi_scelti)].copy()
     if x.empty:
         return
-    x["chiave"] = x["isin"].where(x["isin"].notna() & (x["isin"].astype(str).str.len() > 5), x["prodotto"])
     if raggruppa:
         x = x.groupby(["istituto", "chiave"], as_index=False).agg(isin=("isin", "first"),
             prodotto=("prodotto", "first"), tipo=("tipo", "first"), data=("data", "max"),
-            valore_carico=("valore_carico", "sum"), valore_mercato=("valore_mercato", "sum"))
+            valore_carico=("valore_carico", lambda c: c.sum(min_count=1)), valore_mercato=("valore_mercato", "sum"))
     x["guadagno"] = x["valore_mercato"] - x["valore_carico"]
     x["perc"] = x["guadagno"] / x["valore_carico"].where(x["valore_carico"].abs() > 0.01)
     totale = float(pos["valore_mercato"].sum())
     x["peso"] = x["valore_mercato"] / totale if totale else None
 
     k = st.columns(4)
-    costo, valore = float(x["valore_carico"].sum()), float(x["valore_mercato"].sum())
+    con_costo = x[x["valore_carico"].notna()]
+    costo, valore = float(con_costo["valore_carico"].sum()), float(con_costo["valore_mercato"].sum())
     k[0].metric("💶 Costo di carico", _euro(costo))
-    k[1].metric("📊 Valore oggi", _euro(valore))
+    k[1].metric("📊 Valore oggi", _euro(float(x["valore_mercato"].sum())))
     k[2].metric("🌱 Guadagno dall'acquisto", _euro(valore - costo),
-                f"{(valore - costo) / costo:+.1%}".replace(".", ",") if costo else None)
+                f"{(valore - costo) / costo:+.1%}".replace(".", ",") if costo else None,
+                help="Solo i prodotti di cui si conosce il costo")
     k[3].metric("🔢 Prodotti", f"{len(x)}")
 
-    vista = x.sort_values("guadagno", ascending=False)[
+    vista = x.sort_values("guadagno", ascending=False, na_position="last")[
         ["istituto", "prodotto", "isin", "tipo", "valore_carico", "valore_mercato", "guadagno", "perc", "peso"]]
     vista.columns = ["Istituto", "Prodotto", "ISIN", "Tipo", "Costo", "Valore", "Guadagno", "%", "Peso"]
+    vista["ISIN"] = vista["ISIN"].fillna("").replace("None", "")
     st.dataframe(vista, hide_index=True, width="stretch", height=min(38 * (len(vista) + 1) + 3, 600),
                  column_config={
                      "Costo": st.column_config.NumberColumn(format="euro"),
@@ -238,6 +318,10 @@ def sezione_dettaglio() -> None:
                                                              max_value=float(vista["Peso"].max() or 1))})
     date_ = ", ".join(f"{i} {pd.to_datetime(d):%d/%m/%Y}" for i, d in
                       pos.groupby("istituto")["data"].max().items())
+    senza = int(x["valore_carico"].isna().sum())
+    if senza:
+        st.caption(f"⚠️ {senza} prodotti senza costo (valore {_euro(x.loc[x['valore_carico'].isna(), 'valore_mercato'].sum())}): "
+                   "compaiono in fondo, senza guadagno. Puoi indicare quanto hai versato in ✏️ qui sopra.")
     st.caption(f"Posizioni al: {date_}. Peso = valore del prodotto sul totale delle posizioni caricate. Fineco "
                "include commissioni e diritti nel prezzo di carico; per i titoli in dollari la percentuale "
                "comprende l'effetto del cambio.")
@@ -246,9 +330,9 @@ def sezione_dettaglio() -> None:
     if len(x) > 4:
         top = pd.concat([x.nlargest(10, "guadagno"), x.nsmallest(10, "guadagno")]).drop_duplicates(
             subset=["istituto", "chiave"])
-        top["nome"] = top["prodotto"].str.slice(0, 30)
-        doppi = top["nome"].duplicated(keep=False)
-        top.loc[doppi, "nome"] = top.loc[doppi, "nome"] + " · " + top.loc[doppi, "chiave"].astype(str).str[-4:]
+        nomi = [str(n or "")[:30] for n in top["prodotto"]]
+        conta = Counter(nomi)
+        top["nome"] = [n + (" · " + str(k)[-4:] if conta[n] > 1 else "") for n, k in zip(nomi, top["chiave"])]
         top["segno"] = top["guadagno"].map(lambda g: "positivo" if g >= 0 else "negativo")
         graf = alt.Chart(top).mark_bar().encode(
             y=alt.Y("nome:N", sort="-x", title=None, axis=alt.Axis(labelLimit=240)),
