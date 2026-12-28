@@ -17,6 +17,7 @@ from modules import _pat_controllo as controllo
 from modules import _pat_fasi as fasi
 from modules import _pat_ricevute as ricevute
 from modules import _pat_patrimonio as patrimonio
+from modules import _pat_posizioni as posizioni
 from modules import _pat_regole as regole
 
 MODULE_INFO = {
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS pat_non_doppioni (
 def init_db(conn):
     conn.executescript(SCHEMA)
     patrimonio.init_db(conn)
+    posizioni.init_db(conn)
     fasi.init_db(conn)
     # categorie iniziali (anche quelle aggiunte dopo la prima installazione)
     esistenti = {r[0] for r in conn.execute("SELECT nome FROM pat_categorie")}
@@ -1923,6 +1925,9 @@ def _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, li
                ": per ora nessuno, quindi per i fondi pensione il rendimento è sovrastimato") +
                ". Le polizze contano al valore di riscatto. I fiorini sono convertiti al cambio della fotografia.")
 
+    with st.expander("🔎 Dettaglio per prodotto: guadagno di ogni titolo, fondo, ETF e certificato"):
+        posizioni.sezione_dettaglio()
+
     # ---- 3 · sintesi
     st.divider()
     st.markdown("#### 🧭 In sintesi: perché il patrimonio è cambiato")
@@ -2378,6 +2383,8 @@ PROMEMORIA = [
     ("🌍 Wise", "transaction-history (.csv)", "🔍 Controllo estratti", "mese", ("Carta Wise",)),
     ("🏛️ Patrimonio", "Fineco *Patrimonio totale* (.xls), Mediobanca *I miei titoli* (.csv), K&H estratti PDF",
      "🏦 Patrimonio", "mese", "patrimonio"),
+    ("🔎 Dettaglio titoli", "Fineco: export del Portafoglio di ogni dossier (portafoglio-export.xls); Mediobanca: "
+     "«I miei titoli» (.csv)", "🔄 Flussi e rendimenti → Dettaglio per prodotto", "mese", "posizioni"),
     ("🏢 Fondo pensione (Anima)", "dal sito Anima l'export dei movimenti (export-transactions.xlsx)",
      "📥 Importa / Esporta → Contributi al fondo pensione", "trimestre", "contributi"),
     ("🩺 Rimborsi FASI", "PDF della liquidazione", "📥 Importa / Esporta → FASI", "quando arrivano", None),
@@ -2407,7 +2414,9 @@ def _promemoria() -> None:
 
     righe = ["| Cosa | File da scaricare | Dove caricarlo | Ogni | Nell'app |", "|---|---|---|---|---|"]
     for cosa, file_, dove, ogni, fonte in PROMEMORIA:
-        if fonte == "contributi":
+        if fonte == "posizioni":
+            stato_ = stato(posizioni.ultima_data(), ogni)
+        elif fonte == "contributi":
             r = db.leggi("SELECT MAX(data) AS al FROM pat_contributi")
             stato_ = stato(r[0]["al"] if r else None, "trimestre")
         elif fonte == "patrimonio":
