@@ -80,7 +80,10 @@ def leggi_fineco_portafoglio(file) -> pd.DataFrame:
         "prodotto": d["Titolo"].astype(str).str.strip(), "isin": d["ISIN"].astype(str).str.strip(),
         "tipo": d["Strumento"].astype(str).map(lambda t: TIPI_FINECO.get(t.strip(), t.strip())),
         "quantita": d["Quantità"].map(_num), "valuta": d["Valuta"].astype(str).str.strip(),
-        "valore_carico": d["Valore di carico"].map(_num), "valore_mercato": d["Valore di mercato €"].map(_num)})
+        "valore_carico": d["Valore di carico"].map(_num),
+        # obbligazioni: Fineco conta nel patrimonio anche il rateo (interessi maturati della cedola in corso)
+        "valore_mercato": d["Valore di mercato €"].map(_num).fillna(0)
+        + (d["Rateo"].map(_num).fillna(0) if "Rateo" in d.columns else 0)})
     out["istituto"] = "Fineco"
     return out
 
