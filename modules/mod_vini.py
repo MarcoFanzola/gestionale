@@ -950,9 +950,9 @@ def _html_immagine(p, altezza: int) -> str:
 def _blocco_etichetta(b: dict) -> None:
     """Immagine dell'etichetta: alla prima apertura la cerca sul web in automatico."""
     info = et.leggi(b["cantina"], b["vino"], b["annata"])
-    if info is None:
+    if et.da_riprovare(info):
         with st.spinner("Cerco l'etichetta sul web…"):
-            et.recupera_automatica(b["cantina"], b["vino"], b["annata"])
+            et.recupera_automatica(b["cantina"], b["vino"], b["annata"], limite_s=40)
         info = et.leggi(b["cantina"], b["vino"], b["annata"])
     p = et.percorso(info)
     if p:
@@ -966,7 +966,10 @@ def _blocco_etichetta(b: dict) -> None:
         st.markdown('<div style="border:1px dashed #ccb;border-radius:10px;height:190px;display:flex;'
                     'align-items:center;justify-content:center;color:#998;text-align:center;font-size:.85rem">'
                     '🏷️<br>Etichetta<br>non trovata</div>', unsafe_allow_html=True)
-        st.caption("Cercala nella scheda 🏷️ Etichetta.")
+        if (info or {}).get("esito") == "errore rete":
+            st.caption("Le fonti web ora non rispondono: l'app riproverà da sola più tardi.")
+        else:
+            st.caption("L'app riproverà da sola nei prossimi giorni.")
 
 
 def _gestisci_etichetta(b: dict) -> None:
@@ -2537,6 +2540,8 @@ def sezione_etichette() -> None:
         st.info("Nessuna bottiglia disponibile.")
         return
     mancanti = [v for v in vini if manca(v)]
+    if mancanti and et._lavoro_attivo:
+        st.info("🔄 Sto cercando in sottofondo le etichette mancanti: ricarica la pagina tra un paio di minuti.")
     stato = db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='etichette_filtro_v2'")
     if stato == "in corso":
         st.info("🔄 Sto sostituendo in sottofondo le etichette che mostrano astucci, casse o primi piani "
@@ -2554,6 +2559,22 @@ def sezione_etichette() -> None:
         st.rerun()
     _recupera_mancanti(mancanti, f"🔎 Recupera le {len(mancanti)} mancanti", "et_rec_disp", c2)
     _griglia_galleria(vini, registro, "gal")
+    _stato_fonti()
+
+
+def _stato_fonti() -> None:
+    fonti = et.stato_fonti()
+    if not fonti:
+        return
+    ko = [n for n, f in fonti.items() if f.get("esito") != "ok"]
+    with st.expander("🌐 Fonti per la ricerca delle etichette" + (f" · {len(ko)} non rispondono" if ko else " · tutte ok")):
+        st.caption("Le etichette mancanti vengono cercate da sole: se una fonte non risponde si usano le altre.")
+        righe = []
+        for nome, f in fonti.items():
+            righe.append({"Fonte": nome, "Esito": "✅ risponde" if f.get("esito") == "ok" else "⚠️ non risponde",
+                          "Risultati": f.get("risultati"), "Ultima prova": (f.get("quando") or "").replace("T", " "),
+                          "Dettaglio": f.get("errore") or ""})
+        st.dataframe(righe, hide_index=True, width="stretch")
 
 
 # ==========================================================================
@@ -2633,6 +2654,7 @@ def render():
             vm.init_schema(conn)
             _migra(conn)
         _ricontrollo_una_volta()
+        et.recupero_in_sottofondo()
         if n := vm.importa_risultati():
             _flash(f"Importati {n} nuovi valori di mercato dalla ricerca web.", "📈")
         vm.scrivi_elenco()

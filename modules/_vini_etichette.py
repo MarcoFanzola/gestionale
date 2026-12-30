@@ -1,7 +1,8 @@
 """
 Etichette dei vini: immagine della bottiglia/etichetta recuperata dal web.
 
-- Ricerca immagini su Bing (gratuita, senza chiave) e, in alternativa, DuckDuckGo.
+- Ricerca su Vivino (foto ufficiali della bottiglia) e immagini su Bing, Yahoo, DuckDuckGo:
+  se una fonte è bloccata si usano le altre; le mancanti si ricercano da sole in sottofondo.
 - L'immagine scelta viene scaricata e salvata in etichette/ (percorso relativo all'app),
   così resta visibile anche offline.
 - Un'etichetta vale per cantina + vino + annata (stessa etichetta per tutti i formati).
@@ -29,7 +30,7 @@ import database as db
 CARTELLA = db.DATA_DIR / "etichette"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Safari/537.36")
-TIMEOUT = 8
+TIMEOUT = 7
 LATO_MAX = 700  # px: le immagini salvate vengono ridotte a questa dimensione
 
 
@@ -71,21 +72,61 @@ def _get(url: str, accetta: str = "text/html") -> bytes:
 
 
 # --------------------------------------------------------------------------
-# Ricerca candidati
+# Ricerca candidati: più fonti indipendenti, se una è bloccata si usano le altre
 # --------------------------------------------------------------------------
-def _cerca_bing(q: str, n: int) -> list[dict]:
-    url = "https://www.bing.com/images/search?" + urllib.parse.urlencode(
-        {"q": q, "form": "HDRSC2", "first": "1", "setlang": "it"})
-    testo = _get(url).decode("utf-8", "ignore")
+PAROLE_GENERICHE = {"de", "di", "del", "della", "dei", "la", "le", "il", "lo", "e", "et", "the", "of", "and",
+                    "brut", "champagne", "docg", "doc", "aoc", "igt", "igp", "aop", "vino", "wine", "rosso",
+                    "bianco", "rose", "metodo", "classico", "nv", "sa", "bottiglia", "bottle", "magnum",
+                    "grand", "cru", "premier", "vin", "dop", "superiore", "classic", "extra"}
+
+
+def _parole(s) -> list[str]:
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
+    return [w for w in re.split(r"[^a-z0-9]+", s) if w and not w.isdigit()]
+
+
+def _parse_bing(testo: str, n: int, fonte: str) -> list[dict]:
     out = []
-    for m in re.finditer(r' m="([^"]+)"', testo):
+    for m in re.finditer(r' m="(\{[^"]+)"', testo):
         try:
             j = json.loads(html.unescape(m.group(1)))
         except ValueError:
             continue
         if j.get("murl"):
             out.append({"url": j["murl"], "miniatura": j.get("turl") or j["murl"],
-                        "pagina": j.get("purl", ""), "titolo": j.get("t", ""), "fonte": "Bing"})
+                        "pagina": j.get("purl", ""), "titolo": j.get("t", ""), "fonte": fonte})
+        if len(out) >= n:
+            break
+    return out
+
+
+def _cerca_bing_async(q: str, n: int) -> list[dict]:
+    url = "https://www.bing.com/images/async?" + urllib.parse.urlencode(
+        {"q": q, "first": "0", "count": "35", "mmasync": "1", "setlang": "it"})
+    return _parse_bing(_get(url).decode("utf-8", "ignore"), n, "Bing")
+
+
+def _cerca_bing(q: str, n: int) -> list[dict]:
+    url = "https://www.bing.com/images/search?" + urllib.parse.urlencode(
+        {"q": q, "form": "HDRSC2", "first": "1", "setlang": "it"})
+    return _parse_bing(_get(url).decode("utf-8", "ignore"), n, "Bing")
+
+
+def _cerca_yahoo(q: str, n: int) -> list[dict]:
+    testo = _get("https://images.search.yahoo.com/search/images?" + urllib.parse.urlencode({"p": q})
+                 ).decode("utf-8", "ignore")
+    out = []
+    for blocco in re.findall(r"<li[^>]*id=\"resitem-\d+\".*?</li>", testo, re.S):
+        img = re.search(r'data-origurl="([^"]+)"', blocco)
+        if not img:
+            continue
+        pag = re.search(r'data-referenceurl="([^"]+)"', blocco)
+        mini = re.search(r'<img[^>]+src="([^"]+)"', blocco)
+        tit = re.search(r'tile-title[^"]*"[^>]*>([^<]*)<', blocco)
+        out.append({"url": html.unescape(img.group(1)),
+                    "miniatura": html.unescape(mini.group(1)) if mini else html.unescape(img.group(1)),
+                    "pagina": html.unescape(pag.group(1)) if pag else "",
+                    "titolo": html.unescape(tit.group(1)) if tit else "", "fonte": "Yahoo"})
         if len(out) >= n:
             break
     return out
@@ -103,19 +144,120 @@ def _cerca_ddg(q: str, n: int) -> list[dict]:
              "titolo": r.get("title", ""), "fonte": "DuckDuckGo"} for r in dati.get("results", [])[:n]]
 
 
+def _cerca_vivino(cantina, vino, annata, n: int = 6) -> list[dict]:
+    """Vivino: foto ufficiali della sola bottiglia (sfondo trasparente). Tiene solo i vini il cui nome
+    corrisponde davvero a cantina + vino, il più simile per primo."""
+    q = f"{cantina} {vino}"
+    testo = _get("https://www.vivino.com/search/wines?" + urllib.parse.urlencode({"q": q})).decode("utf-8", "ignore")
+    m = re.search(r'data-ssr-props="([^"]*initialExploreResults[^"]*)"', testo)
+    if not m:
+        raise RuntimeError("pagina Vivino senza risultati leggibili")
+    dati = json.loads(html.unescape(m.group(1)))
+    matches = (dati.get("initialExploreResults") or {}).get("matches") or []
+    cerca = [w for w in _parole(q) if w not in PAROLE_GENERICHE]
+    obblig = [w for w in _parole(cantina) if w not in PAROLE_GENERICHE] or _parole(cantina)
+    anno = str(annata or "").strip()
+    out = []
+    for x in matches:
+        v = x.get("vintage") or {}
+        img = ((v.get("image") or {}).get("variations") or {})
+        grande = img.get("bottle_large") or img.get("bottle_medium")
+        if not grande:
+            continue
+        nome = v.get("name", "")
+        parole = set(_parole(nome))
+        if not all(w in parole for w in obblig):
+            continue
+        trovate = sum(w in parole for w in cerca) / max(1, len(cerca))
+        if trovate < 0.6:
+            continue
+        extra = len([w for w in parole if w not in PAROLE_GENERICHE and w not in cerca])
+        punti = trovate - 0.15 * extra + (0.1 if anno and str(v.get("year")) == anno else 0)
+        wine = v.get("wine") or {}
+        pagina = (f"https://www.vivino.com/w/{wine['id']}" if wine.get("id")
+                  else "https://www.vivino.com/search/wines?" + urllib.parse.urlencode({"q": q}))
+        def assoluto(u):
+            return "https:" + u if u.startswith("//") else u
+        out.append((punti, {"url": assoluto(grande), "miniatura": assoluto(img.get("bottle_medium") or grande),
+                            "pagina": pagina, "titolo": nome, "fonte": "Vivino"}))
+    out.sort(key=lambda t: -t[0])
+    viste, ris = set(), []
+    for _, c in out:
+        if c["url"] not in viste:
+            viste.add(c["url"])
+            ris.append(c)
+    return ris[:n]
+
+
+MOTORI = (("Bing", _cerca_bing_async), ("Bing (classico)", _cerca_bing), ("Yahoo", _cerca_yahoo),
+          ("DuckDuckGo", _cerca_ddg))
+
+
+def _annota_fonte(nome: str, n: int | None, errore: str | None = None) -> None:
+    """Ricorda l'ultimo esito di ogni fonte (visibile nella sezione Etichette)."""
+    try:
+        stato = json.loads(db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='etichette_fonti'") or "{}")
+        stato[nome] = {"quando": datetime.now().isoformat(timespec="minutes"),
+                       "esito": "ok" if errore is None else "errore",
+                       "risultati": n, "errore": (errore or "")[:160]}
+        db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('etichette_fonti', ?)",
+                  (json.dumps(stato),))
+    except Exception:
+        pass
+
+
+def stato_fonti() -> dict:
+    try:
+        return json.loads(db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='etichette_fonti'") or "{}")
+    except Exception:
+        return {}
+
+
+def _prova(nome: str, funzione, *args) -> tuple[list[dict], str | None]:
+    try:
+        ris = funzione(*args)
+        _annota_fonte(nome, len(ris))
+        return ris, None
+    except Exception as e:
+        _annota_fonte(nome, None, str(e))
+        return [], f"{nome}: {e}"
+
+
+def _unisci(liste: list[list[dict]], n: int) -> list[dict]:
+    """Alterna i risultati delle fonti (il migliore di ciascuna per primo), senza doppioni."""
+    out, viste = [], set()
+    for i in range(max((len(x) for x in liste), default=0)):
+        for x in liste:
+            if i < len(x) and x[i]["url"] not in viste:
+                viste.add(x[i]["url"])
+                out.append(x[i])
+    return out[:n]
+
+
 def cerca_candidati(cantina, vino, annata, n: int = 8, testo: str | None = None) -> list[dict]:
+    """Candidati per la scelta manuale: prima Vivino, poi i motori di ricerca immagini che rispondono."""
     q = testo or query(cantina, vino, annata)
-    errori = []
-    for funzione in (_cerca_bing, _cerca_ddg):
-        try:
-            ris = funzione(q, n)
-            if ris:
-                return ris
-        except Exception as e:  # rete assente, sito cambiato…
-            errori.append(f"{funzione.__name__}: {e}")
-    if errori:
+    errori, liste = [], []
+    viv, err = _prova("Vivino", _cerca_vivino, cantina, vino, annata, 4)
+    liste.append(viv)
+    if err:
+        errori.append(err)
+    trovati = 0
+    for nome, funzione in MOTORI:
+        if nome == "Bing (classico)" and any(c.get("fonte") == "Bing" for x in liste for c in x):
+            continue
+        ris, err = _prova(nome, funzione, q, n)
+        if err:
+            errori.append(err)
+        if ris:
+            liste.append(ris)
+            trovati += 1
+            if trovati >= 2:   # bastano due motori che rispondono
+                break
+    out = _unisci(liste, n + len(viv))
+    if not out and errori and len(errori) >= 1 + len(MOTORI):
         raise RuntimeError("; ".join(errori))
-    return []
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -135,6 +277,14 @@ def titolo_escluso(titolo: str) -> bool:
 def analizza(img) -> tuple[bool, str, tuple | None]:
     """(ok, motivo, riquadro) - ok se l'immagine mostra una sola bottiglia scontornata.
     riquadro = (x0, y0, x1, y1) della bottiglia in proporzione 0..1, per ritagliarla."""
+    if img.mode == "P" and "transparency" in img.info:
+        img = img.convert("RGBA")
+    if img.mode in ("RGBA", "LA"):
+        alfa = img.getchannel("A").copy()
+        alfa.thumbnail((320, 320))
+        m = np.asarray(alfa) > 40
+        if (~m).mean() > 0.2:   # sfondo trasparente: la sagoma è già ritagliata
+            return _forma(m)
     im = img.convert("RGB")
     im.thumbnail((320, 320))
     a = np.asarray(im).astype(np.int16)
@@ -154,7 +304,12 @@ def analizza(img) -> tuple[bool, str, tuple | None]:
             if piatto(sx) and piatto(dx) and np.abs(np.median(sx, 0) - np.median(dx, 0)).sum() < 60:
                 return True, "bottiglia ritagliata a filo", None
         return False, "sfondo non uniforme (foto ambientata o primo piano)", None
-    mask = np.abs(a - sfondo).sum(2) > 60
+    return _forma(np.abs(a - sfondo).sum(2) > 60)
+
+
+def _forma(mask) -> tuple[bool, str, tuple | None]:
+    """Controlla che la sagoma (pixel diversi dallo sfondo) sia quella di una bottiglia singola."""
+    h, w = mask.shape
     righe, col = mask.sum(1), mask.sum(0)
     rr = np.where(righe > max(2, 0.01 * w))[0]
     cc = np.where(col > max(2, 0.01 * h))[0]
@@ -252,46 +407,153 @@ def da_url(cantina, vino, annata, url: str) -> None:
 def _query_alternative(cantina, vino, annata) -> list[str]:
     anno = annata if annata and str(annata).strip().upper() not in ("S.A.", "SA", "NV") else ""
     base = " ".join(x for x in (cantina, vino, anno) if x)
-    return [query(cantina, vino, annata), base + " bottle", base]
+    return [query(cantina, vino, annata), base + " bottle"]
 
 
-def recupera_automatica(cantina, vino, annata) -> bool:
-    """Ricerca automatica: prende il primo risultato che è davvero la foto di UNA bottiglia
-    (niente astucci, casse, primi piani). Prova più ricerche; se nessuna va bene, nessuna etichetta."""
-    visti, provati, rete_ok = set(), 0, False
-    for q in _query_alternative(cantina, vino, annata):
+ATTESA_ERRORE_H = 2      # dopo un problema di rete riprova dopo 2 ore
+ATTESA_NON_TROVATA_G = 3  # se non trovata riprova dopo 3 giorni (le fonti cambiano)
+
+
+def da_riprovare(info: dict | None) -> bool:
+    """True se conviene (ri)cercare l'etichetta in automatico."""
+    if info is None:
+        return True
+    if info.get("file") or info.get("manuale"):
+        return False
+    try:
+        eta = datetime.now() - datetime.fromisoformat(info["aggiornato_il"])
+    except (TypeError, ValueError, KeyError):
+        return True
+    if info.get("esito") == "errore rete":
+        return eta.total_seconds() > ATTESA_ERRORE_H * 3600
+    return eta.days >= ATTESA_NON_TROVATA_G
+
+
+def _pertinente(c: dict, cantina) -> bool:
+    """Per la scelta 'di riserva': il nome della cantina compare nel titolo o nella pagina."""
+    testo = " ".join(_parole(f"{c.get('titolo')} {c.get('pagina')} {c.get('url')}"))
+    obblig = [w for w in _parole(cantina) if w not in PAROLE_GENERICHE] or _parole(cantina)
+    return bool(obblig) and all(w in testo for w in obblig)
+
+
+def recupera_automatica(cantina, vino, annata, limite_s: int = 75) -> bool:
+    """Ricerca automatica dell'etichetta, senza intervento:
+    1) Vivino: foto ufficiale della sola bottiglia del vino corrispondente;
+    2) motori di ricerca immagini (Bing, Yahoo, DuckDuckGo: si usano quelli che rispondono),
+       tenendo il primo risultato che è davvero la foto di UNA bottiglia;
+    3) se nessuna foto supera il controllo, la prima immagine pertinente (si potrà ricontrollare).
+    Se nessuna fonte risponde registra 'errore rete' e riprova da sola più tardi."""
+    import time
+    from PIL import Image
+    fine = time.monotonic() + limite_s
+    candidati, viste, risposte = [], set(), 0
+
+    def aggiungi(lista):
+        for c in lista:
+            if c["url"] not in viste and not titolo_escluso(c.get("titolo")):
+                viste.add(c["url"])
+                candidati.append(c)
+
+    viv, err = _prova("Vivino", _cerca_vivino, cantina, vino, annata, 4)
+    risposte += err is None
+    aggiungi(viv)
+    for c in viv:   # foto ufficiali: basta che si scarichino e siano una bottiglia
         try:
-            cand = cerca_candidati(cantina, vino, annata, n=15, testo=q)
-            rete_ok = True
+            usa_candidato(cantina, vino, annata, c, automatica=True)
+            return True
         except Exception:
             continue
-        for c in cand:
-            if c["url"] in visti or titolo_escluso(c.get("titolo")):
-                continue
-            visti.add(c["url"])
-            provati += 1
-            # prima la miniatura (veloce) per scartare subito le immagini sbagliate
-            try:
-                if c.get("miniatura") and c["miniatura"] != c["url"]:
-                    from PIL import Image
-                    if not analizza(Image.open(io.BytesIO(_get(c["miniatura"], "image/*"))))[0]:
-                        continue
-                usa_candidato(cantina, vino, annata, c, automatica=True)
-                return True
-            except Exception:
-                continue
-        if provati >= 30:
+
+    provati = 0
+    for q in _query_alternative(cantina, vino, annata):
+        for nome, funzione in MOTORI:
+            if time.monotonic() > fine:
+                break
+            ris, err = _prova(nome, funzione, q, 15)
+            if err is None:
+                risposte += 1
+            nuovi = [c for c in ris if c["url"] not in viste and not titolo_escluso(c.get("titolo"))]
+            aggiungi(ris)
+            for c in nuovi:
+                if time.monotonic() > fine or provati >= 25:
+                    break
+                provati += 1
+                try:  # prima la miniatura (veloce) per scartare subito le immagini sbagliate
+                    if c.get("miniatura") and c["miniatura"] != c["url"]:
+                        if not analizza(Image.open(io.BytesIO(_get(c["miniatura"], "image/*"))))[0]:
+                            continue
+                    usa_candidato(cantina, vino, annata, c, automatica=True)
+                    return True
+                except Exception:
+                    continue
+            if ris:
+                break   # questo motore ha risposto: non serve interrogare gli altri per la stessa ricerca
+
+    # riserva: la prima immagine pertinente, anche se non è scontornata
+    for c in [x for x in candidati if _pertinente(x, cantina)][:6]:
+        if time.monotonic() > fine + 20:
             break
-    if not rete_ok:
-        return False  # rete non disponibile: riproverà la prossima volta
+        try:
+            usa_candidato(cantina, vino, annata, c, automatica=False)
+            db.esegui("UPDATE vini_etichette SET manuale=0, esito='ok (da verificare)' WHERE chiave=?",
+                      (chiave(cantina, vino, annata),))
+            return True
+        except Exception:
+            continue
+
     vecchia = leggi(cantina, vino, annata)
     if vecchia and vecchia.get("file"):
-        try:
-            (CARTELLA / vecchia["file"]).unlink()
-        except OSError:
-            pass
-    _registra(cantina, vino, annata, None, None, None, None, None, "non trovata")
+        return False   # c'era già un'immagine: la lascio
+    _registra(cantina, vino, annata, None, None, None, None, None,
+              "non trovata" if risposte else "errore rete")
     return False
+
+
+def mancanti_da_cercare() -> list[dict]:
+    """Vini in cantina o consumati senza etichetta, per cui è ora di (ri)provare la ricerca."""
+    reg = tutte()
+    out = []
+    for v in db.leggi("SELECT DISTINCT cantina, vino, annata FROM vini_bottiglie"):
+        if da_riprovare(reg.get(chiave(v["cantina"], v["vino"], v["annata"]))):
+            out.append(v)
+    return out
+
+
+_lavoro_attivo = False
+
+
+def recupero_in_sottofondo() -> bool:
+    """Cerca in sottofondo le etichette mancanti (al massimo una volta ogni 30 minuti).
+    -> True se una ricerca è in corso."""
+    global _lavoro_attivo
+    if _lavoro_attivo:
+        return True
+    ultimo = db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='etichette_auto_ultimo'")
+    try:
+        if ultimo and (datetime.now() - datetime.fromisoformat(ultimo)).total_seconds() < 1800:
+            return False
+    except ValueError:
+        pass
+    da_fare = mancanti_da_cercare()
+    db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('etichette_auto_ultimo', ?)",
+              (datetime.now().isoformat(timespec="seconds"),))
+    if not da_fare:
+        return False
+
+    def lavoro():
+        global _lavoro_attivo
+        try:
+            for v in da_fare[:15]:
+                try:
+                    recupera_automatica(v["cantina"], v["vino"], v["annata"])
+                except Exception:
+                    pass
+        finally:
+            _lavoro_attivo = False
+    import threading
+    _lavoro_attivo = True
+    threading.Thread(target=lavoro, daemon=True).start()
+    return True
 
 
 def da_ricontrollare() -> list[dict]:
