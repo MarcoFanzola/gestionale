@@ -18,6 +18,7 @@ from modules import _pat_fasi as fasi
 from modules import _pat_ricevute as ricevute
 from modules import _pat_patrimonio as patrimonio
 from modules import _pat_posizioni as posizioni
+from modules import _pat_rendimenti as rendimenti
 from modules import _pat_regole as regole
 
 MODULE_INFO = {
@@ -136,6 +137,7 @@ def init_db(conn):
     conn.executescript(SCHEMA)
     patrimonio.init_db(conn)
     posizioni.init_db(conn)
+    rendimenti.init_db(conn)
     fasi.init_db(conn)
     # categorie iniziali (anche quelle aggiunte dopo la prima installazione)
     esistenti = {r[0] for r in conn.execute("SELECT nome FROM pat_categorie")}
@@ -2406,6 +2408,12 @@ PROMEMORIA = [
     ("🏢 Arti & Mestieri · contributi", "Export dei movimenti (export-transactions.xlsx): TFR e contributi",
      "Sito Anima → Area riservata → Movimenti → esporta Excel", "📥 Importa / Esporta → Contributi al fondo pensione",
      "trimestre", "contributi"),
+    ("📈 Fineco · rendimenti dell'anno", "**Rendicontazione Unica** (PDF), periodo **dal 1° gennaio al 31/12**: "
+     "guadagno e rendimento di ogni prodotto", "Sito Fineco → Consulenza e investimenti → Report e Diagnosi",
+     "🔄 Flussi e rendimenti → 🔎 Dettaglio per prodotto → 📅 Nell'anno", "anno", "rend_fineco"),
+    ("📈 Mediobanca · rendiconto titoli", "**Rendiconto titoli** trimestrale (PDF): posizioni e movimenti del "
+     "trimestre", "Sito Mediobanca Premier → Archivio → Rendiconti (o chiedilo all'advisor)",
+     "🔄 Flussi e rendimenti → 🔎 Dettaglio per prodotto → 📅 Nell'anno", "trimestre", "rend_mb"),
     ("🩺 Rimborsi FASI", "PDF della liquidazione", "Area iscritti FASI / e-mail", "📥 Importa / Esporta → FASI",
      "quando arrivano", None),
     ("🧾 Ricevute Generali", "PDF delle quietanze", "E-mail Generali", "📥 Importa / Esporta → ricevute",
@@ -2461,6 +2469,12 @@ def _stato_promemoria() -> list[dict]:
     for cosa, file_, scarica, carica, ogni, fonte in PROMEMORIA:
         if fonte == "posizioni":
             al = posizioni.ultima_data()
+        elif fonte == "rend_fineco":
+            r = db.leggi("SELECT MAX(al) AS al FROM pat_rend_fineco")
+            al = r[0]["al"] if r else None
+        elif fonte == "rend_mb":
+            r = db.leggi("SELECT MAX(data) AS al FROM pat_mb_rendiconti")
+            al = r[0]["al"] if r else None
         elif fonte == "contributi":
             r = db.leggi("SELECT MAX(data) AS al FROM pat_contributi")
             al = r[0]["al"] if r else None
@@ -2519,9 +2533,15 @@ def controlli_dati() -> list[str]:
         avvisi.append("🏢 **Arti & Mestieri**: carica l'estratto conto annuale (PDF): aggiorna valore e versato.")
     if (oggi.month == 12 and oggi.day >= 15) or (oggi.month == 1 and oggi.day <= 20):
         anno = oggi.year if oggi.month == 12 else oggi.year - 1
-        avvisi.append(f"🎆 **Fotografia di fine anno**: tra il 31/12/{anno} e il 10/01/{anno + 1} carica il patrimonio "
-                      "di tutte le banche e il dettaglio titoli. Sono il punto di partenza per i rendimenti del "
-                      f"{anno + 1}, anche prodotto per prodotto.")
+        da, a = date(anno, 12, 28), date(anno + 1, 1, 10)
+        # banche da aggiornare ogni mese (lista 📋) che non hanno ancora la fotografia di fine anno;
+        # polizze e fondi pensione hanno estratti trimestrali/annuali e non contano
+        mensili = {f[1] for *_, ogni, f in PROMEMORIA if ogni == "mese" and isinstance(f, tuple) and f[0] == "foto"}
+        mancano = sorted(k for k, d in foto.items() if k in mensili and not (da <= d <= a))
+        if mancano:
+            avvisi.append(f"🎆 **Fotografia di fine anno**: manca ancora per {', '.join(mancano)}. Tra il "
+                          f"31/12/{anno} e il 10/01/{anno + 1} carica il patrimonio (e il dettaglio titoli): è il "
+                          f"punto di partenza per i rendimenti del {anno + 1}, anche prodotto per prodotto.")
     return avvisi
 
 

@@ -362,11 +362,24 @@ def _carica() -> None:
 
 
 def sezione_dettaglio(flussi: pd.DataFrame | None = None) -> None:
-    """Sottosezione: guadagno o perdita di ogni prodotto rispetto al prezzo di carico."""
+    """Sottosezione con due viste: guadagno dall'acquisto e guadagno nell'anno (Livello 2)."""
+    from modules import _pat_rendimenti as rendimenti
+    DALL, ANNO = "🌱 Dall'acquisto", "📅 Nell'anno"
+    vista = st.segmented_control("Vista", [DALL, ANNO], default=DALL, key="ppos_vista",
+                                 label_visibility="collapsed") or DALL
+    if vista == ANNO:
+        pos = ultime_posizioni()
+        mb = pos[pos["istituto"] == rendimenti.MEDIOBANCA] if not pos.empty else None
+        rendimenti.sezione(mb)
+        return
+    _dall_acquisto(flussi)
+
+
+def _dall_acquisto(flussi: pd.DataFrame | None = None) -> None:
+    """Guadagno o perdita di ogni prodotto rispetto al prezzo di carico."""
     st.caption("Per ogni titolo, fondo, ETF o certificato: **quanto hai pagato** (prezzo medio di carico, compresi "
                "tutti i versamenti dei piani di accumulo) e **quanto vale oggi**, come li calcolano le banche. È il "
-               "guadagno dall'acquisto, non solo di quest'anno. Le posizioni salvate restano: dal prossimo anno "
-               "servono anche per il rendimento di ogni prodotto nell'anno.")
+               "guadagno dall'acquisto, non solo di quest'anno: quello dell'anno è nella vista 📅 Nell'anno.")
     st.caption("📥 Le posizioni si aggiornano da sole quando aggiorni in 🏦 Patrimonio **Fineco** (Patrimonio totale + "
                "Portafoglio + financial-reporting, insieme) e **Mediobanca Premier** (I miei titoli).")
     pos = ultime_posizioni()
