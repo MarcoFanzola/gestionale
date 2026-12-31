@@ -161,6 +161,12 @@ def init_db(conn):
             b = "Fineco" if nome.strip().upper() == "SDD" else istituto_di(nome, "")
             if b in ("Fineco", "K&H", "Mediobanca Premier", "Wise"):
                 conn.execute("UPDATE pat_metodi SET banca=? WHERE id=?", (b, mid))
+    # giroconti registrati per errore tra due conti K&H (cambio fiorini ↔ euro): non escono dalla banca
+    conn.execute("""DELETE FROM pat_movimenti WHERE note='Giroconto dal controllo incrociato'
+                    AND categoria_id IN (SELECT id FROM pat_categorie WHERE nome='Giroconto')
+                    AND metodo_id IN (SELECT id FROM pat_metodi WHERE nome='Conto K&H')
+                    AND (UPPER(descrizione) LIKE '%TVEZET%' OR descrizione LIKE '%SAJÁT SZÁMLÁK%'
+                         OR descrizione LIKE '%SAJAT SZAMLAK%')""")
     if "banca" not in colonne:
         # banca da cui è passato il movimento (dagli estratti): serve a distinguere i bonifici Fineco da quelli K&H
         conn.execute("ALTER TABLE pat_movimenti ADD COLUMN banca TEXT")

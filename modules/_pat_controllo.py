@@ -487,7 +487,12 @@ def banca_di(fonte: str) -> str | None:
 
 def e_giroconto(m: MovBanca) -> bool:
     """Trasferimento tra due banche diverse tue (non quelli interni alla stessa banca né il saldo della carta)."""
-    return bool(m.escluso) and "altro conto" in m.escluso
+    if not (m.escluso and "altro conto" in m.escluso):
+        return False
+    # cambi valuta e trasferimenti tra due conti K&H (fiorini ↔ euro): restano nella stessa banca
+    if "K&H" in m.fonte and re.search(r"ÁTVEZET|ATVEZET|SAJÁT SZÁMLÁK|SAJAT SZAMLAK", m.testo.upper()):
+        return False
+    return True
 
 
 def giroconto_da_registrare(m: MovBanca) -> dict:
