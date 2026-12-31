@@ -633,7 +633,7 @@ def sezione_mese(df: pd.DataFrame) -> None:
     if tot["Entrata"]:
         extra.append(f"💰 entrate **{_euro(tot['Entrata'])}**")
         extra.append(f"🐷 risparmio **{_euro(tot['Entrata'] - tot['Spesa corrente'] - tot['Tasse'])}**")
-    rett = d[(d["importo"] < 0) & (d["tipo"] != "Entrata")]
+    rett = d[(d["importo"] < 0) & (d["tipo"] != "Entrata") & (d["categoria"] != "Giroconto")]
     if len(rett):
         extra.append(f"↩️ già al netto di {len(rett)} rettifiche (sconti, rimborsi FASI…) per "
                      f"**{_euro(-rett['importo'].sum())}**")
@@ -1814,6 +1814,8 @@ def sezione_flussi(df: pd.DataFrame) -> None:
                           "Variazione": _euro(f["liquidita"].iloc[0] - i["liquidita"].iloc[0])
                           if len(i) and len(f) else "—"})
     st.dataframe(pd.DataFrame(per_banca), hide_index=True, width="content")
+    with st.expander("➕ Calcolata e reale banca per banca: dove sta la differenza"):
+        _liquidita_calcolata_per_banca(df, anno, banche, inizio_df, fine_df)
     avvisi = []
     for b in banche:
         f = fine_df[fine_df["istituto"] == b]
@@ -1831,6 +1833,53 @@ def sezione_flussi(df: pd.DataFrame) -> None:
 
     st.divider()
     _blocco_investimenti(df, anno, fine, inizio_df, fine_df, voci, liq_reale, liq_calcolata)
+
+
+def _liquidita_calcolata_per_banca(df: pd.DataFrame, anno: int, banche: list, inizio_df: pd.DataFrame,
+                                   fine_df: pd.DataFrame) -> None:
+    """Liquidità calcolata di ogni banca (inizio + movimenti registrati con i suoi metodi) accanto a quella reale."""
+    x = df[df["anno"] == anno]
+    # giroconti: importo > 0 = uscito da quella banca, < 0 = entrato
+    segno = [1 if c == "Disinvestimenti" or t == "Entrata" else
+             (-1 if t in ("Spesa corrente", "Tasse", "Assicurazione", "Investimento") or c == "Giroconto" else 0)
+             for t, c in zip(x["tipo"], x["categoria"])]
+    x = x.assign(netto=x["importo"] * segno,
+                 banca=[istituto_di(m, d) if isinstance(m, str) and m.strip() else "Altro"
+                        for m, d in zip(x["metodo"], x["descrizione"])])
+    x = x[x["netto"] != 0]
+    righe = []
+    for b in banche + sorted(set(x["banca"]) - set(banche)):
+        i = inizio_df[inizio_df["istituto"] == b]
+        f = fine_df[fine_df["istituto"] == b]
+        mov = x[x["banca"] == b]
+        if b not in banche and mov.empty:
+            continue
+        ini = float(i["liquidita"].iloc[0]) if len(i) else 0.0
+        calc = ini + float(mov["netto"].sum())
+        reale = float(f["liquidita"].iloc[0]) if len(f) else None
+        righe.append({"Banca": b if b in banche else f"{b} (senza conto nel patrimonio)",
+                      f"Al 31/12/{anno - 1}": ini, "Entrato": float(mov.loc[mov["netto"] > 0, "netto"].sum()),
+                      "Uscito": -float(mov.loc[mov["netto"] < 0, "netto"].sum()), "Calcolata": calc,
+                      "Reale": reale, "Differenza": None if reale is None else reale - calc,
+                      "Reale al": f["data"].iloc[0].date() if len(f) else None})
+    t = pd.DataFrame(righe)
+    if t.empty:
+        return
+    tot = {"Banca": "TOTALE", **{c: t[c].sum(min_count=1) for c in t.columns if c not in ("Banca", "Reale al")}}
+    if t["Reale"].isna().any():   # senza la liquidità reale di tutte, il totale non è confrontabile
+        tot["Reale"] = tot["Differenza"] = None
+    t = pd.concat([t, pd.DataFrame([tot])], ignore_index=True)
+    euro = st.column_config.NumberColumn(format="euro")
+    st.dataframe(t, hide_index=True, width="stretch",
+                 column_config={c: euro for c in t.columns if c not in ("Banca", "Reale al")}
+                 | {"Reale al": st.column_config.DateColumn(format="DD/MM/YYYY")})
+    st.caption("Calcolata = saldo al 31/12 + entrate e disinvestimenti − spese, tasse, premi e investimenti "
+               "± giroconti tra i tuoi conti, registrati con i metodi di pagamento di quella banca (Bonifico e "
+               "Bancomat contano su Fineco). I giroconti si registrano dal 🔍 Controllo estratti: se ne manca "
+               "qualcuno, la differenza si sposta da una banca all'altra ma nel totale si annulla; se un giroconto è "
+               "registrato da una parte sola, il totale di questa tabella non coincide con la liquidità calcolata in "
+               "alto: carica anche l'estratto dell'altra banca. Una banca con la fotografia vecchia ha la differenza "
+               "dei movimenti registrati dopo quella data.")
 
 
 def istituto_versamento(r) -> str:
@@ -2767,7 +2816,27 @@ def sezione_controllo(df: pd.DataFrame) -> None:
     c[2].metric("❓ Solo nell'app", len(ris["solo_app"]),
                 _euro(ris["solo_app"]["importo"].sum()) if len(ris["solo_app"]) else None, delta_color="off")
     c[3].metric("⏭️ Non conteggiati", len(ris["esclusi"]), help="Giroconti, saldo della carta, addebiti stornati")
-    if not ris["mancanti"] and not len(ris["solo_app"]):
+    gir, gir_gia = controllo.giroconti(banca, df)
+    if gir:
+        with st.container(border=True):
+            st.markdown(f"##### 🔁 Giroconti tra i tuoi conti da registrare ({len(gir)})")
+            st.caption("Trasferimenti tra le tue banche: **non cambiano** spese, entrate e risparmio (categoria "
+                       "🔁 Giroconto, esclusa da tutti i totali), ma servono a confrontare la liquidità **banca per "
+                       "banca** in 🔄 Flussi e rendimenti." + (f" Già registrati: {gir_gia}." if gir_gia else ""))
+            vista = pd.DataFrame(gir)[["data", "descrizione", "importo", "verso", "metodo"]]
+            st.dataframe(vista, hide_index=True, width="stretch",
+                         column_config={"data": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                        "importo": st.column_config.NumberColumn(format="euro")})
+            if st.button("🔁 Registra il giroconto" if len(gir) == 1 else f"🔁 Registra i {len(gir)} giroconti",
+                         key=f"pc_gir_{v}"):
+                da = pd.DataFrame(gir).assign(note="Giroconto dal controllo incrociato")
+                da["data"] = pd.to_datetime(da["data"]).dt.date
+                n, _ = importa_movimenti(da[["data", "descrizione", "importo", "metodo", "categoria", "note",
+                                             "verso"]], "controllo estratti")
+                st.session_state["pc_v"] = v + 1
+                _flash(f"Registrati {n} giroconti.", "🔁")
+                st.rerun()
+    if not ris["mancanti"] and not len(ris["solo_app"]) and not gir:
         st.success(f"Tutto allineato: nell'app ci sono già tutti i movimenti degli estratti, non c'è niente da "
                    f"importare. Ho registrato che i dati sono aggiornati al {max(aggiornati, fin):%d/%m/%Y}.")
 

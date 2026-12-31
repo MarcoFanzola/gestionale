@@ -469,6 +469,48 @@ def _annulla_storni(movimenti: list[MovBanca]) -> None:
 
 
 # --------------------------------------------------------------------------
+# Giroconti tra i tuoi conti: non contano nei totali, ma servono al confronto banca per banca
+# --------------------------------------------------------------------------
+_METODO_BANCA = (("Mediobanca", "Conto Mediobanca"), ("K&H", "Conto K&H"), ("Wise", "Carta Wise"),
+                 ("Fineco", "Bonifico"))
+
+
+def e_giroconto(m: MovBanca) -> bool:
+    """Trasferimento tra due banche diverse tue (non quelli interni alla stessa banca né il saldo della carta)."""
+    return bool(m.escluso) and "altro conto" in m.escluso
+
+
+def giroconto_da_registrare(m: MovBanca) -> dict:
+    metodo = next((v for k, v in _METODO_BANCA if k in m.fonte), m.metodo)
+    verso = "uscita" if m.importo > 0 else "entrata"
+    testo = re.sub(r"\s+", " ", m.testo).strip()
+    return {"data": m.data, "descrizione": (f"GIROCONTO {'VERSO' if verso == 'uscita' else 'DA'} ALTRO CONTO - "
+                                            f"{testo}").upper()[:80],
+            "importo": abs(m.importo), "metodo": metodo, "categoria": "Giroconto", "verso": verso,
+            "banca": m.fonte}
+
+
+def giroconti(banca: list[MovBanca], app: pd.DataFrame) -> tuple[list[dict], int]:
+    """-> (giroconti da registrare, quanti già presenti). Un giroconto è già presente se nell'app c'è un
+    movimento di categoria Giroconto con lo stesso metodo, importo e verso entro 3 giorni."""
+    reg = app[app["categoria"] == "Giroconto"] if "categoria" in app.columns else app.iloc[0:0]
+    liberi = set(reg.index)
+    nuovi, gia = [], 0
+    for m in [x for x in banca if e_giroconto(x)]:
+        g = giroconto_da_registrare(m)
+        segno = 1 if g["verso"] == "uscita" else -1
+        cand = [k for k in liberi if reg.at[k, "metodo"] == g["metodo"]
+                and abs(reg.at[k, "importo"] - segno * g["importo"]) < 0.015
+                and abs((reg.at[k, "data"].date() - g["data"]).days) <= 3]
+        if cand:
+            liberi.discard(cand[0])
+            gia += 1
+        else:
+            nuovi.append(g)
+    return nuovi, gia
+
+
+# --------------------------------------------------------------------------
 # Abbinamento con i movimenti dell'app
 # --------------------------------------------------------------------------
 def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
@@ -481,7 +523,7 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
                 "periodo": None, "metodi": set()}
     inizio, fine = min(m.data for m in attivi), max(m.data for m in attivi)
     metodi = {x for m in attivi for x in m.metodi_match}
-    a = app.copy()
+    a = app[app["categoria"] != "Giroconto"].copy() if "categoria" in app.columns else app.copy()
     a["giorno"] = a["data"].dt.date
     a = a[(a["giorno"] >= inizio - timedelta(days=TOLLERANZA_GIORNI)) &
           (a["giorno"] <= fine + timedelta(days=TOLLERANZA_GIORNI))]
