@@ -511,8 +511,12 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
         cand = cand[cand["giorno"].map(lambda d: abs((d - m.data).days) <= giorni)]
         if cand.empty:
             return None
+        # a parità di data e importo vince lo stesso metodo del file (es. Conto Mediobanca prima di un
+        # Bonifico generico) e poi la stessa categoria
         punteggio = (cand["giorno"].map(lambda d: abs((d - m.data).days))
                      + (~cand["metodo"].isin(m.metodi_match)) * 3
+                     + (cand["metodo"] != m.metodo) * 0.5
+                     + ((cand["categoria"] != m.categoria) * 0.3 if m.categoria else 0)
                      + (cand["netto"] - m.importo).abs())
         return punteggio.idxmin()
 
@@ -575,4 +579,5 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
     solo_app = a.loc[[k for k in liberi if a.at[k, "netto"] > 0 and a.at[k, "tipo"] != "Giroconto"
                       and coperto(k)]].sort_values("data")
     return {"abbinati": abbinati, "differenze": differenze, "mancanti": mancanti, "solo_app": solo_app,
-            "esclusi": esclusi, "periodo": (inizio, fine), "metodi": metodi}
+            "esclusi": esclusi, "periodo": (min(m.data for m in banca), max(m.data for m in banca)),
+            "metodi": metodi}

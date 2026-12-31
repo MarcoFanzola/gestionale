@@ -2422,10 +2422,34 @@ def _dove_personalizzato() -> dict:
         return {}
 
 
+def _estratti_aggiornati() -> dict:
+    """Metodo -> giorno fino al quale gli estratti caricati nel Controllo estratti sono completi."""
+    import json
+    try:
+        return json.loads(db.leggi_valore("SELECT valore FROM app_meta WHERE chiave='estratti_aggiornati'") or "{}")
+    except (ValueError, TypeError):
+        return {}
+
+
+def _segna_estratti_aggiornati(metodi: set, al: date) -> None:
+    import json
+    dati = _estratti_aggiornati()
+    cambiato = False
+    for m in metodi:
+        if m and (dati.get(m) or "") < al.isoformat():
+            dati[m], cambiato = al.isoformat(), True
+    if cambiato:
+        db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('estratti_aggiornati', ?)",
+                  (json.dumps(dati),))
+
+
 def _stato_promemoria() -> list[dict]:
     """Per ogni voce del promemoria: data dell'ultimo dato presente e stato (ok / da aggiornare / fermo / mai)."""
     ultimi = {r["nome"]: r["al"] for r in db.leggi(
         "SELECT m.nome, MAX(p.data) AS al FROM pat_movimenti p JOIN pat_metodi m ON m.id=p.metodo_id GROUP BY m.nome")}
+    for metodo, al in _estratti_aggiornati().items():   # estratti controllati fino a quel giorno
+        if not ultimi.get(metodo) or str(ultimi[metodo])[:10] < al:
+            ultimi[metodo] = al
     foto = {r["nome"]: r["al"] for r in db.leggi(
         "SELECT i.nome, MAX(v.data) AS al FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id GROUP BY i.nome")}
     oggi = date.today()
@@ -2694,7 +2718,15 @@ def sezione_controllo(df: pd.DataFrame) -> None:
         return
     ini, fin = ris["periodo"]
     fonti = sorted({m.fonte for m in banca})
-    st.markdown(f"**{', '.join(fonti)}** · dal {ini:%d/%m/%Y} al {fin:%d/%m/%Y}")
+    c1, c2 = st.columns([3, 1])
+    aggiornati = c2.date_input("Estratti aggiornati fino al", value=date.today(), max_value=date.today(),
+                               format="DD/MM/YYYY", key=f"pc_al_{v}",
+                               help="Il giorno in cui hai scaricato gli estratti: vale anche se negli ultimi giorni "
+                                    "non ci sono stati movimenti. Serve alla lista 📋 per sapere fin quando i dati "
+                                    "sono aggiornati.")
+    c1.markdown(f"**{', '.join(fonti)}** · aggiornati al **{aggiornati:%d/%m/%Y}**  \n"
+                f"movimenti dal {ini:%d/%m/%Y} al {fin:%d/%m/%Y}")
+    _segna_estratti_aggiornati({m.metodo for m in banca}, max(aggiornati, fin))
     c = st.columns(4)
     c[0].metric("✅ Abbinati", len(ris["abbinati"]) + len(ris["differenze"]))
     c[1].metric("➕ Da aggiungere", len(ris["mancanti"]),
