@@ -2445,8 +2445,11 @@ def _segna_estratti_aggiornati(metodi: set, al: date) -> None:
 
 def _stato_promemoria() -> list[dict]:
     """Per ogni voce del promemoria: data dell'ultimo dato presente e stato (ok / da aggiornare / fermo / mai)."""
+    # contano solo i movimenti arrivati dai file della banca: quelli inseriti a mano non dicono che
+    # l'estratto è stato caricato
     ultimi = {r["nome"]: r["al"] for r in db.leggi(
-        "SELECT m.nome, MAX(p.data) AS al FROM pat_movimenti p JOIN pat_metodi m ON m.id=p.metodo_id GROUP BY m.nome")}
+        "SELECT m.nome, MAX(p.data) AS al FROM pat_movimenti p JOIN pat_metodi m ON m.id=p.metodo_id "
+        "WHERE COALESCE(p.origine, 'manuale') <> 'manuale' GROUP BY m.nome")}
     for metodo, al in _estratti_aggiornati().items():   # estratti controllati fino a quel giorno
         if not ultimi.get(metodo) or str(ultimi[metodo])[:10] < al:
             ultimi[metodo] = al
@@ -2734,6 +2737,9 @@ def sezione_controllo(df: pd.DataFrame) -> None:
     c[2].metric("❓ Solo nell'app", len(ris["solo_app"]),
                 _euro(ris["solo_app"]["importo"].sum()) if len(ris["solo_app"]) else None, delta_color="off")
     c[3].metric("⏭️ Non conteggiati", len(ris["esclusi"]), help="Giroconti, saldo della carta, addebiti stornati")
+    if not ris["mancanti"] and not len(ris["solo_app"]):
+        st.success(f"Tutto allineato: nell'app ci sono già tutti i movimenti degli estratti, non c'è niente da "
+                   f"importare. Ho registrato che i dati sono aggiornati al {max(aggiornati, fin):%d/%m/%Y}.")
 
     if ris["mancanti"]:
         st.markdown("##### ➕ Negli estratti ma non nell'app")
