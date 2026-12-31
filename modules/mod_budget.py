@@ -154,6 +154,16 @@ def init_db(conn):
     if "confermato" not in colonne:
         # controlli che hai già verificato per questo movimento (es. "inv", "disinv"): non vengono più proposti
         conn.execute("ALTER TABLE pat_movimenti ADD COLUMN confermato TEXT")
+    if "banca" not in {r[1] for r in conn.execute("PRAGMA table_info(pat_metodi)")}:
+        # banca di ogni metodo di pagamento (modificabile in ⚙️ Categorie e metodi); SDD = addebiti su Fineco
+        conn.execute("ALTER TABLE pat_metodi ADD COLUMN banca TEXT")
+        for mid, nome in conn.execute("SELECT id, nome FROM pat_metodi").fetchall():
+            b = "Fineco" if nome.strip().upper() == "SDD" else istituto_di(nome, "")
+            if b in ("Fineco", "K&H", "Mediobanca Premier", "Wise"):
+                conn.execute("UPDATE pat_metodi SET banca=? WHERE id=?", (b, mid))
+    if "banca" not in colonne:
+        # banca da cui è passato il movimento (dagli estratti): serve a distinguere i bonifici Fineco da quelli K&H
+        conn.execute("ALTER TABLE pat_movimenti ADD COLUMN banca TEXT")
     for nome, tipo in (("valuta", "TEXT"), ("importo_valuta", "REAL")):
         if nome not in colonne:   # spese pagate in un'altra valuta: importo originale (l'importo resta in €)
             conn.execute(f"ALTER TABLE pat_movimenti ADD COLUMN {nome} {tipo}")
@@ -318,7 +328,8 @@ def suggerisci_categoria(descrizione: str) -> str | None:
 
 def movimenti_df() -> pd.DataFrame:
     df = db.leggi_df("""SELECT m.id, m.data, m.descrizione, m.importo, c.nome AS categoria, c.tipo,
-                               me.nome AS metodo, m.note, m.origine, m.confermato, m.valuta, m.importo_valuta
+                               me.nome AS metodo, m.note, m.origine, m.confermato, m.valuta, m.importo_valuta,
+                               m.banca
                         FROM pat_movimenti m
                         LEFT JOIN pat_categorie c ON c.id=m.categoria_id
                         LEFT JOIN pat_metodi me ON me.id=m.metodo_id
@@ -386,7 +397,7 @@ def istituto_di(metodo, descrizione) -> str:
         return "K&H"
     if "WISE" in m:
         return "Wise"
-    if "FINECO" in m or m in ("BONIFICO", "BANCOMAT") or "FINECO" in d:
+    if "FINECO" in m or m in ("BONIFICO", "BANCOMAT", "SDD") or "FINECO" in d:
         return "Fineco"
     return m.title() or "Altro"
 
@@ -1843,9 +1854,12 @@ def _liquidita_calcolata_per_banca(df: pd.DataFrame, anno: int, banche: list, in
     segno = [1 if c == "Disinvestimenti" or t == "Entrata" else
              (-1 if t in ("Spesa corrente", "Tasse", "Assicurazione", "Investimento") or c == "Giroconto" else 0)
              for t, c in zip(x["tipo"], x["categoria"])]
+    banca_metodo = {r["nome"]: r["banca"] for r in db.leggi("SELECT nome, banca FROM pat_metodi") if r["banca"]}
     x = x.assign(netto=x["importo"] * segno,
-                 banca=[istituto_di(m, d) if isinstance(m, str) and m.strip() else "Altro"
-                        for m, d in zip(x["metodo"], x["descrizione"])])
+                 banca=[b if isinstance(b, str) and b else banca_metodo.get(m) or
+                        (istituto_di(m, d) if isinstance(m, str) and m.strip() else "Altro")
+                        for b, m, d in zip(x["banca"] if "banca" in x.columns else [None] * len(x),
+                                           x["metodo"], x["descrizione"])])
     x = x[x["netto"] != 0]
     righe = []
     for b in banche + sorted(set(x["banca"]) - set(banche)):
@@ -1874,8 +1888,8 @@ def _liquidita_calcolata_per_banca(df: pd.DataFrame, anno: int, banche: list, in
                  column_config={c: euro for c in t.columns if c not in ("Banca", "Reale al")}
                  | {"Reale al": st.column_config.DateColumn(format="DD/MM/YYYY")})
     st.caption("Calcolata = saldo al 31/12 + entrate e disinvestimenti − spese, tasse, premi e investimenti "
-               "± giroconti tra i tuoi conti, registrati con i metodi di pagamento di quella banca (Bonifico e "
-               "Bancomat contano su Fineco). I giroconti si registrano dal 🔍 Controllo estratti: se ne manca "
+               "± giroconti tra i tuoi conti. Ogni movimento conta sulla banca dell'estratto da cui è arrivato, "
+               "altrimenti su quella del suo metodo di pagamento (⚙️ Categorie e metodi → colonna Banca). I giroconti si registrano dal 🔍 Controllo estratti: se ne manca "
                "qualcuno, la differenza si sposta da una banca all'altra ma nel totale si annulla; se un giroconto è "
                "registrato da una parte sola, il totale di questa tabella non coincide con la liquidità calcolata in "
                "alto: carica anche l'estratto dell'altra banca. Una banca con la fotografia vecchia ha la differenza "
@@ -2059,14 +2073,22 @@ def sezione_impostazioni() -> None:
                                                                                                 required=True),
                                        "attiva": "Attiva"})
     st.markdown("##### Metodi di pagamento")
-    met = db.leggi_df("SELECT id, nome, tipo, attivo FROM pat_metodi ORDER BY ordine, nome")
+    met = db.leggi_df("SELECT id, nome, tipo, banca, attivo FROM pat_metodi ORDER BY ordine, nome")
     met["attivo"] = met["attivo"].astype(bool)
+    banche_opz = sorted({r["nome"] for r in db.leggi("SELECT nome FROM pat_istituti WHERE attivo=1")}
+                        | {"Fineco", "K&H", "Mediobanca Premier", "Wise"})
     em = st.data_editor(met, hide_index=True, num_rows="dynamic", width="stretch", key="pi_met",
                         column_config={"id": None, "nome": "Nome",
                                        "tipo": st.column_config.SelectboxColumn(
                                            "Tipo", options=["Carta", "Conto", "Contanti", "Altro"]),
+                                       "banca": st.column_config.SelectboxColumn(
+                                           "Banca", options=banche_opz,
+                                           help="Conto da cui escono o su cui arrivano i soldi: serve al confronto "
+                                                "della liquidità banca per banca. Vuoto per i contanti."),
                                        "attivo": "Attivo"})
-    st.caption("Disattiva invece di eliminare: i movimenti già registrati conservano categoria e metodo.")
+    st.caption("Disattiva invece di eliminare: i movimenti già registrati conservano categoria e metodo. "
+               "**Banca**: per i metodi generici (Bonifico, Bancomat, SDD) vale quando il movimento non arriva da un "
+               "estratto; i movimenti caricati dagli estratti tengono la banca dell'estratto.")
     if st.button("💾 Salva categorie e metodi", type="primary"):
         with db.connessione() as conn:
             for k, r in ed.reset_index(drop=True).iterrows():
@@ -2083,11 +2105,13 @@ def sezione_impostazioni() -> None:
                 if not str(r["nome"] or "").strip():
                     continue
                 if pd.isna(r["id"]):
-                    conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?,?,?,?)",
-                                 (r["nome"].strip(), r["tipo"], k, int(bool(r["attivo"]))))
+                    conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo, banca) "
+                                 "VALUES (?,?,?,?,?)", (r["nome"].strip(), r["tipo"], k, int(bool(r["attivo"])),
+                                                        r["banca"] if isinstance(r["banca"], str) else None))
                 else:
-                    conn.execute("UPDATE pat_metodi SET nome=?, tipo=?, ordine=?, attivo=? WHERE id=?",
-                                 (r["nome"].strip(), r["tipo"], k, int(bool(r["attivo"])), int(r["id"])))
+                    conn.execute("UPDATE pat_metodi SET nome=?, tipo=?, ordine=?, attivo=?, banca=? WHERE id=?",
+                                 (r["nome"].strip(), r["tipo"], k, int(bool(r["attivo"])),
+                                  r["banca"] if isinstance(r["banca"], str) and r["banca"] else None, int(r["id"])))
         _flash("Categorie e metodi salvati.")
         st.rerun()
 
@@ -2147,10 +2171,12 @@ def importa_movimenti(df: pd.DataFrame, origine: str = "import") -> tuple[int, i
             esistenti[chiave] -= 1
             saltati += 1
             continue
+        banca = getattr(r, "banca", None)
         nuovi.append((r.data.isoformat(), r.descrizione, round(r.importo, 2), cid[r.categoria], mid[r.metodo],
-                      r.note if isinstance(r.note, str) and r.note.strip() else None, origine))
-    db.esegui_molti("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id, metodo_id, note, origine)
-                       VALUES (?,?,?,?,?,?,?)""", nuovi)
+                      r.note if isinstance(r.note, str) and r.note.strip() else None, origine,
+                      banca if isinstance(banca, str) and banca else None))
+    db.esegui_molti("""INSERT INTO pat_movimenti (data, descrizione, importo, categoria_id, metodo_id, note, origine,
+                                                  banca) VALUES (?,?,?,?,?,?,?,?)""", nuovi)
     return len(nuovi), saltati
 
 
@@ -2816,13 +2842,18 @@ def sezione_controllo(df: pd.DataFrame) -> None:
     c[2].metric("❓ Solo nell'app", len(ris["solo_app"]),
                 _euro(ris["solo_app"]["importo"].sum()) if len(ris["solo_app"]) else None, delta_color="off")
     c[3].metric("⏭️ Non conteggiati", len(ris["esclusi"]), help="Giroconti, saldo della carta, addebiti stornati")
+    # i movimenti abbinati prendono la banca dell'estratto (un «Bonifico» può essere Fineco o K&H)
+    da_segnare = [(controllo.banca_di(m.fonte), int(r["id"])) for m, r in ris["abbinati"] + ris["differenze"]
+                  if controllo.banca_di(m.fonte) and not (isinstance(r.get("banca"), str) and r.get("banca"))]
+    if da_segnare:
+        db.esegui_molti("UPDATE pat_movimenti SET banca=? WHERE id=? AND banca IS NULL", da_segnare)
     # giroconti tra i tuoi conti: sono un dato di fatto, si registrano subito (non cambiano nessun totale)
     gir, _ = controllo.giroconti(banca, df)
     if gir:
         da = pd.DataFrame(gir).assign(note="Giroconto dal controllo incrociato")
         da["data"] = pd.to_datetime(da["data"]).dt.date
-        n, _ = importa_movimenti(da[["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]],
-                                 "controllo estratti")
+        n, _ = importa_movimenti(da[["data", "descrizione", "importo", "metodo", "categoria", "note", "verso",
+                                     "banca"]], "controllo estratti")
         if n:
             st.info(f"🔁 Registrati {'1 giroconto' if n == 1 else f'{n} giroconti'} tra i tuoi conti "
                     "(non cambiano spese ed entrate: servono al confronto banca per banca).")
@@ -2849,11 +2880,13 @@ def sezione_controllo(df: pd.DataFrame) -> None:
             righe.append({"aggiungi": True, "data": m.data, "descrizione": m.descrizione or m.testo[:70].upper(),
                           "verso": "⬅️ entrata" if entrata else "➡️ uscita",
                           "importo": round(abs(m.importo), 2), "metodo": m.metodo, "categoria": cat,
-                          "da_banca": m.testo[:120]})
+                          "da_banca": m.testo[:120], "banca": controllo.banca_di(m.fonte)})
         # niente controllo doppioni qui: l'abbinamento uno-a-uno ha già escluso i movimenti presenti
         righe = pd.DataFrame(righe)
         tab = st.data_editor(righe, hide_index=True, width="stretch", key=f"pc_tab_{v}",
                              disabled=["data", "da_banca", "verso"],
+                             column_order=["aggiungi", "data", "descrizione", "verso", "importo", "metodo",
+                                           "categoria", "da_banca"],
                              column_config={
                                  "aggiungi": st.column_config.CheckboxColumn("➕", width="small"),
                                  "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
@@ -2873,7 +2906,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                                  (nome, "Conto" if nome.lower().startswith("conto") else "Altro"))
             da_importare = scelti.assign(note="Aggiunto dal controllo incrociato",
                                          verso=scelti["verso"].map(lambda x: "entrata" if "entrata" in x else "uscita"))[
-                ["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]]
+                ["data", "descrizione", "importo", "metodo", "categoria", "note", "verso", "banca"]]
             n, saltati = importa_movimenti(da_importare, "controllo estratti")
             _flash(f"Aggiunti {n} movimenti.", "➕")
             st.session_state["pc_v"] = v + 1

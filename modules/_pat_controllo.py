@@ -475,6 +475,16 @@ _METODO_BANCA = (("Mediobanca", "Conto Mediobanca"), ("K&H", "Conto K&H"), ("Wis
                  ("Fineco", "Bonifico"))
 
 
+def banca_di(fonte: str) -> str | None:
+    """Istituto (come nel patrimonio) a cui appartiene un estratto."""
+    f = str(fonte or "")
+    for chiave, banca in (("Mediobanca", "Mediobanca Premier"), ("K&H", "K&H"), ("Wise", "Wise"),
+                          ("Fineco", "Fineco")):
+        if chiave in f:
+            return banca
+    return None
+
+
 def e_giroconto(m: MovBanca) -> bool:
     """Trasferimento tra due banche diverse tue (non quelli interni alla stessa banca né il saldo della carta)."""
     return bool(m.escluso) and "altro conto" in m.escluso
@@ -487,7 +497,7 @@ def giroconto_da_registrare(m: MovBanca) -> dict:
     return {"data": m.data, "descrizione": (f"GIROCONTO {'VERSO' if verso == 'uscita' else 'DA'} ALTRO CONTO - "
                                             f"{testo}").upper()[:80],
             "importo": abs(m.importo), "metodo": metodo, "categoria": "Giroconto", "verso": verso,
-            "banca": m.fonte}
+            "banca": banca_di(m.fonte)}
 
 
 def giroconti(banca: list[MovBanca], app: pd.DataFrame) -> tuple[list[dict], int]:
