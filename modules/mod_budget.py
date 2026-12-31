@@ -2816,27 +2816,17 @@ def sezione_controllo(df: pd.DataFrame) -> None:
     c[2].metric("❓ Solo nell'app", len(ris["solo_app"]),
                 _euro(ris["solo_app"]["importo"].sum()) if len(ris["solo_app"]) else None, delta_color="off")
     c[3].metric("⏭️ Non conteggiati", len(ris["esclusi"]), help="Giroconti, saldo della carta, addebiti stornati")
-    gir, gir_gia = controllo.giroconti(banca, df)
+    # giroconti tra i tuoi conti: sono un dato di fatto, si registrano subito (non cambiano nessun totale)
+    gir, _ = controllo.giroconti(banca, df)
     if gir:
-        with st.container(border=True):
-            st.markdown(f"##### 🔁 Giroconti tra i tuoi conti da registrare ({len(gir)})")
-            st.caption("Trasferimenti tra le tue banche: **non cambiano** spese, entrate e risparmio (categoria "
-                       "🔁 Giroconto, esclusa da tutti i totali), ma servono a confrontare la liquidità **banca per "
-                       "banca** in 🔄 Flussi e rendimenti." + (f" Già registrati: {gir_gia}." if gir_gia else ""))
-            vista = pd.DataFrame(gir)[["data", "descrizione", "importo", "verso", "metodo"]]
-            st.dataframe(vista, hide_index=True, width="stretch",
-                         column_config={"data": st.column_config.DateColumn(format="DD/MM/YYYY"),
-                                        "importo": st.column_config.NumberColumn(format="euro")})
-            if st.button("🔁 Registra il giroconto" if len(gir) == 1 else f"🔁 Registra i {len(gir)} giroconti",
-                         key=f"pc_gir_{v}"):
-                da = pd.DataFrame(gir).assign(note="Giroconto dal controllo incrociato")
-                da["data"] = pd.to_datetime(da["data"]).dt.date
-                n, _ = importa_movimenti(da[["data", "descrizione", "importo", "metodo", "categoria", "note",
-                                             "verso"]], "controllo estratti")
-                st.session_state["pc_v"] = v + 1
-                _flash(f"Registrati {n} giroconti.", "🔁")
-                st.rerun()
-    if not ris["mancanti"] and not len(ris["solo_app"]) and not gir:
+        da = pd.DataFrame(gir).assign(note="Giroconto dal controllo incrociato")
+        da["data"] = pd.to_datetime(da["data"]).dt.date
+        n, _ = importa_movimenti(da[["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]],
+                                 "controllo estratti")
+        if n:
+            st.info(f"🔁 Registrati {'1 giroconto' if n == 1 else f'{n} giroconti'} tra i tuoi conti "
+                    "(non cambiano spese ed entrate: servono al confronto banca per banca).")
+    if not ris["mancanti"] and not len(ris["solo_app"]):
         st.success(f"Tutto allineato: nell'app ci sono già tutti i movimenti degli estratti, non c'è niente da "
                    f"importare. Ho registrato che i dati sono aggiornati al {max(aggiornati, fin):%d/%m/%Y}.")
 
