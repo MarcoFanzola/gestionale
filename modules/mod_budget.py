@@ -2498,13 +2498,29 @@ def _stato_promemoria() -> list[dict]:
     return out
 
 
-def controlli_dati() -> list[str]:
-    """Incoerenze che rendono i numeri non aggiornati o non confrontabili (oltre ai caricamenti scaduti)."""
+def _fine_anno(foto: dict, oggi: date) -> tuple[int, list, list] | None:
+    """Nel periodo di fine anno: (anno, banche mensili con la fotografia, banche senza)."""
+    if not ((oggi.month == 12 and oggi.day >= 15) or (oggi.month == 1 and oggi.day <= 20)):
+        return None
+    anno = oggi.year if oggi.month == 12 else oggi.year - 1
+    da, a = date(anno, 12, 28), date(anno + 1, 1, 10)
+    # banche da aggiornare ogni mese (lista 📋); polizze e fondi pensione hanno estratti trimestrali/annuali
+    mensili = {f[1] for *_, ogni, f in PROMEMORIA if ogni == "mese" and isinstance(f, tuple) and f[0] == "foto"}
+    fatte = sorted(k for k, d in foto.items() if k in mensili and da <= d <= a)
+    mancano = sorted(k for k, d in foto.items() if k in mensili and not (da <= d <= a))
+    return anno, fatte, mancano
+
+
+def controlli_dati(banner: bool = False) -> list[str]:
+    """Incoerenze che rendono i numeri non aggiornati o non confrontabili (oltre ai caricamenti scaduti).
+    banner=True: solo quelle da segnalare in cima alla pagina (non la fotografia di fine anno, che è nella lista)."""
     avvisi, oggi = [], date.today()
     foto = {r["nome"]: pd.to_datetime(r["al"]).date() for r in db.leggi(
         "SELECT i.nome, MAX(v.data) AS al FROM pat_valori v JOIN pat_istituti i ON i.id=v.istituto_id "
         "WHERE i.attivo=1 GROUP BY i.nome")}
-    recenti = {k: d for k, d in foto.items() if (oggi - d).days <= 400}
+    fine_anno = _fine_anno(foto, oggi)
+    in_attesa = set(fine_anno[2]) if fine_anno else set()   # già segnalate come «fotografia di fine anno»
+    recenti = {k: d for k, d in foto.items() if (oggi - d).days <= 400 and k not in in_attesa}
     if len(recenti) > 1:
         piu_recente = max(recenti.values())
         indietro = [f"{k} ({d:%d/%m})" for k, d in sorted(recenti.items(), key=lambda x: x[1])
@@ -2517,7 +2533,7 @@ def controlli_dati() -> list[str]:
         "SELECT istituto, MAX(data) AS d FROM pat_posizioni GROUP BY istituto")}
     for ist, d in pos.items():
         if ist in foto and abs((foto[ist] - d).days) > 10:
-            avvisi.append(f"🔎 **{ist}**: dettaglio titoli del {d:%d/%m} e patrimonio del {foto[ist]:%d/%m}. "
+            avvisi.append(f"🔎 **{ist}**: dettaglio titoli del {d:%d/%m/%Y} e patrimonio del {foto[ist]:%d/%m/%Y}. "
                           "Caricali lo stesso giorno, così valori e guadagni coincidono.")
     try:
         senza = posizioni.da_patrimonio(set(pos))
@@ -2531,17 +2547,11 @@ def controlli_dati() -> list[str]:
                         WHERE i.nome=? AND v.origine LIKE 'file%'""", (patrimonio.ISTITUTO_ANIMA,))
     if anima and anima[0]["d"] and (oggi - pd.to_datetime(anima[0]["d"]).date()).days > 430:
         avvisi.append("🏢 **Arti & Mestieri**: carica l'estratto conto annuale (PDF): aggiorna valore e versato.")
-    if (oggi.month == 12 and oggi.day >= 15) or (oggi.month == 1 and oggi.day <= 20):
-        anno = oggi.year if oggi.month == 12 else oggi.year - 1
-        da, a = date(anno, 12, 28), date(anno + 1, 1, 10)
-        # banche da aggiornare ogni mese (lista 📋) che non hanno ancora la fotografia di fine anno;
-        # polizze e fondi pensione hanno estratti trimestrali/annuali e non contano
-        mensili = {f[1] for *_, ogni, f in PROMEMORIA if ogni == "mese" and isinstance(f, tuple) and f[0] == "foto"}
-        mancano = sorted(k for k, d in foto.items() if k in mensili and not (da <= d <= a))
-        if mancano:
-            avvisi.append(f"🎆 **Fotografia di fine anno**: manca ancora per {', '.join(mancano)}. Tra il "
-                          f"31/12/{anno} e il 10/01/{anno + 1} carica il patrimonio (e il dettaglio titoli): è il "
-                          f"punto di partenza per i rendimenti del {anno + 1}, anche prodotto per prodotto.")
+    if fine_anno and fine_anno[2] and not banner:
+        anno, fatte, mancano = fine_anno
+        avvisi.append(f"🎆 **Fotografia di fine anno**: " + (f"fatta per {', '.join(fatte)}; " if fatte else "")
+                      + f"manca ancora per {', '.join(mancano)}. Caricala appena disponibile, entro il "
+                      f"10/01/{anno + 1}: è il punto di partenza per i rendimenti del {anno + 1}.")
     return avvisi
 
 
@@ -2553,7 +2563,7 @@ def banner_promemoria() -> None:
     """Riquadro in cima alla pagina: cosa caricare e cosa sistemare."""
     stati = _stato_promemoria()
     da_fare = [r for r in stati if r["stato"] in ("vecchio", "fermo", "mai")]
-    avvisi = controlli_dati()
+    avvisi = controlli_dati(banner=True)
     if not da_fare and not avvisi:
         return
     righe = [f"{'🔴' if r['stato'] in ('fermo', 'mai') else '🟠'} {r['cosa']}"
