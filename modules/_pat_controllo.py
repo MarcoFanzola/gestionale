@@ -411,7 +411,8 @@ def banche_num(x) -> float:
 def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
     """Riconosce ogni file e ritorna i movimenti; secondo valore = nomi dei file non riconosciuti."""
     movimenti, ignoti = [], []
-    for f in files:
+    for k_file, f in enumerate(files):
+        n_prima = len(movimenti)
         try:
             if e_carta_fineco(f):
                 movimenti += leggi_carta_fineco(f)
@@ -427,12 +428,22 @@ def leggi_estratti(files) -> tuple[list[MovBanca], list[str]]:
                 ignoti.append(f.name)
         except Exception as e:
             ignoti.append(f"{f.name} ({e})")
-    # stessi movimenti presenti in più file (es. due export che si sovrappongono)
-    visti, unici = set(), []
+        for m in movimenti[n_prima:]:
+            m.extra["_file"] = k_file
+    # stessi movimenti presenti in più file (es. due export che si sovrappongono): di ogni operazione tengo
+    # tante copie quante ne ha il file che ne contiene di più. Due operazioni uguali nello STESSO file
+    # (es. due prelievi da 100 € allo stesso sportello, due ingressi da 30 €) sono entrambe vere.
+    from collections import Counter
+    per_file: dict = {}
     for m in movimenti:
         chiave = (m.fonte, m.data, round(m.importo, 2), m.testo)
-        if chiave not in visti:
-            visti.add(chiave)
+        per_file.setdefault(chiave, Counter())[m.extra.get("_file")] += 1
+    tenuti: Counter = Counter()
+    unici = []
+    for m in movimenti:
+        chiave = (m.fonte, m.data, round(m.importo, 2), m.testo)
+        if tenuti[chiave] < max(per_file[chiave].values()):
+            tenuti[chiave] += 1
             unici.append(m)
     # i prelievi bancomat compaiono sia nella carta sia nel conto: ne tengo uno solo
     carta = [m for m in unici if m.fonte == "Carta Fineco"]
