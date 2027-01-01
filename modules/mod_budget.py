@@ -2828,6 +2828,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                "data entro una settimana) e ti mostra cosa manca. Giroconti tra i tuoi conti e saldo mensile della carta "
                "non vengono contati.")
     v = st.session_state.get("pc_v", 0)
+    w = f"{v}_{st.session_state.get('pc_w', 0)}"   # tabelle: si azzerano dopo «Applica», i file restano caricati
     files = st.file_uploader("Estratti", type=["xlsx", "xls", "csv"], accept_multiple_files=True,
                              key=f"pc_files_{v}")
     if not files:
@@ -2904,7 +2905,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                           "da_banca": m.testo[:120], "banca": controllo.banca_di(m.fonte)})
         # niente controllo doppioni qui: l'abbinamento uno-a-uno ha già escluso i movimenti presenti
         righe = pd.DataFrame(righe)
-        tab = st.data_editor(righe, hide_index=True, width="stretch", key=f"pc_tab_{v}",
+        tab = st.data_editor(righe, hide_index=True, width="stretch", key=f"pc_tab_{w}",
                              disabled=["data", "da_banca", "verso"],
                              column_order=["aggiungi", "data", "descrizione", "verso", "importo", "metodo",
                                            "categoria", "da_banca"],
@@ -2919,19 +2920,8 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                                  "categoria": st.column_config.SelectboxColumn("Categoria", options=cats),
                                  "da_banca": st.column_config.TextColumn("Testo della banca", width="medium")})
         scelti = tab[tab["aggiungi"]]
-        if st.button(f"➕ Aggiungi {len(scelti)} movimenti", type="primary", disabled=scelti.empty):
-            db.backup(f"prima_controllo_{datetime.now():%Y%m%d_%H%M}.db")
-            with db.connessione() as conn:
-                for nome in set(scelti["metodo"]) - set(_ids("pat_metodi")):
-                    conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?,?,50,1)",
-                                 (nome, "Conto" if nome.lower().startswith("conto") else "Altro"))
-            da_importare = scelti.assign(note="Aggiunto dal controllo incrociato",
-                                         verso=scelti["verso"].map(lambda x: "entrata" if "entrata" in x else "uscita"))[
-                ["data", "descrizione", "importo", "metodo", "categoria", "note", "verso", "banca"]]
-            n, saltati = importa_movimenti(da_importare, "controllo estratti", salta_uguali=False)
-            _flash(f"Aggiunti {n} movimenti.", "➕")
-            st.session_state["pc_v"] = v + 1
-            st.rerun()
+    else:
+        scelti = pd.DataFrame()
 
     if ris["differenze"]:
         with st.expander(f"⚖️ Abbinati con una piccola differenza d'importo ({len(ris['differenze'])})",
@@ -2952,7 +2942,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                                 "_vecchio": float(r["importo"])})
             tab_d = pd.DataFrame(righe_d)
             ed_d = st.data_editor(tab_d.drop(columns=["_id", "_nuovo", "_vecchio"]), hide_index=True, width="stretch",
-                                  disabled=[k for k in tab_d.columns if k != "allinea"], key=f"pc_diff_{v}",
+                                  disabled=[k for k in tab_d.columns if k != "allinea"], key=f"pc_diff_{w}",
                                   column_config={"allinea": st.column_config.CheckboxColumn("Allinea", width="small"),
                                                  "Importo estratto": st.column_config.NumberColumn(
                                                      "Importo estratto", format="localized", step=0.01),
@@ -2960,7 +2950,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
                                                      "Differenza", format="localized", step=0.01)})
             scelte = tab_d[ed_d["allinea"].values]
             if st.button(f"⚖️ Allinea {len(scelte)} importi all'estratto", disabled=scelte.empty,
-                         key=f"pc_allinea_{v}"):
+                         key=f"pc_allinea_{w}"):
                 db.backup(f"prima_allineamento_{datetime.now():%Y%m%d_%H%M}.db")
                 with db.connessione() as conn:
                     for _, r in scelte.iterrows():
@@ -2976,10 +2966,59 @@ def sezione_controllo(df: pd.DataFrame) -> None:
             st.caption("Movimenti registrati con " + ", ".join(sorted(ris["metodi"])) +
                        " nel periodo, che negli estratti non trovo. Controlla importo, data o metodo di pagamento: "
                        "potrebbero essere stati pagati con un'altra carta o essere un errore di battitura.")
-            vista = ris["solo_app"][["data", "descrizione", "importo", "metodo", "categoria"]].copy()
-            vista["data"] = vista["data"].dt.strftime("%d/%m/%Y")
-            vista["importo"] = vista["importo"].map(_euro)
-            st.dataframe(vista, hide_index=True, width="stretch")
+            st.caption("Spunta **🗑️** per eliminare un movimento (es. un doppione o la quota già coperta da una "
+                       "spesa intera), oppure cambia il **metodo** se l'hai pagato in un altro modo (es. Contanti): "
+                       "poi premi **✅ Applica** qui sotto, insieme ai movimenti da aggiungere.")
+            solo = ris["solo_app"][["id", "data", "descrizione", "importo", "metodo", "categoria"]].copy()
+            solo.insert(0, "elimina", False)
+            solo["data"] = solo["data"].dt.date
+            ed_solo = st.data_editor(
+                solo, hide_index=True, width="stretch", key=f"pc_solo_{w}",
+                disabled=["data", "descrizione", "importo", "categoria"],
+                column_config={"id": None,
+                               "elimina": st.column_config.CheckboxColumn("🗑️", width="small"),
+                               "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                               "descrizione": st.column_config.TextColumn("Descrizione", width="large"),
+                               "importo": st.column_config.NumberColumn("Importo €", format="localized"),
+                               "metodo": st.column_config.SelectboxColumn(
+                                   "Metodo", options=[x["nome"] for x in _metodi(False)]),
+                               "categoria": st.column_config.TextColumn("Categoria")})
+            da_eliminare = ed_solo[ed_solo["elimina"]]["id"].astype(int).tolist()
+            cambi_metodo = [(m, int(i)) for i, m, prima, el in zip(ed_solo["id"], ed_solo["metodo"], solo["metodo"],
+                                                                     ed_solo["elimina"]) if m != prima and not el]
+    else:
+        da_eliminare, cambi_metodo = [], []
+
+    # un solo pulsante per tutte le correzioni: aggiunge, elimina e cambia metodo insieme
+    n_agg = len(scelti)
+    if n_agg or da_eliminare or cambi_metodo:
+        parti = ([f"aggiungi {n_agg}"] if n_agg else []) + ([f"elimina {len(da_eliminare)}"] if da_eliminare else []) \
+            + ([f"cambia metodo a {len(cambi_metodo)}"] if cambi_metodo else [])
+        if st.button("✅ Applica: " + " · ".join(parti), type="primary", key=f"pc_applica_{w}"):
+            db.backup(f"prima_controllo_{datetime.now():%Y%m%d_%H%M}.db")
+            n = 0
+            if n_agg:
+                with db.connessione() as conn:
+                    for nome in set(scelti["metodo"]) - set(_ids("pat_metodi")):
+                        conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?,?,50,1)",
+                                     (nome, "Conto" if nome.lower().startswith("conto") else "Altro"))
+                da_importare = scelti.assign(
+                    note="Aggiunto dal controllo incrociato",
+                    verso=scelti["verso"].map(lambda x: "entrata" if "entrata" in x else "uscita"))[
+                    ["data", "descrizione", "importo", "metodo", "categoria", "note", "verso", "banca"]]
+                n, _ = importa_movimenti(da_importare, "controllo estratti", salta_uguali=False)
+            mid = _ids("pat_metodi")
+            with db.connessione() as conn:
+                for i in da_eliminare:
+                    conn.execute("DELETE FROM pat_movimenti WHERE id=?", (i,))
+                for metodo, i in cambi_metodo:
+                    conn.execute("UPDATE pat_movimenti SET metodo_id=?, banca=NULL WHERE id=?", (mid.get(metodo), i))
+            fatto = ([f"aggiunti {n}"] if n_agg else []) + ([f"eliminati {len(da_eliminare)}"] if da_eliminare
+                                                           else []) + \
+                ([f"metodo cambiato a {len(cambi_metodo)}"] if cambi_metodo else [])
+            _flash("Movimenti " + ", ".join(fatto) + ". Il confronto qui sotto è aggiornato.", "✅")
+            st.session_state["pc_w"] = st.session_state.get("pc_w", 0) + 1
+            st.rerun()
 
     with st.expander(f"✅ Abbinati ({len(ris['abbinati'])})"):
         st.dataframe(pd.DataFrame([{"Data": m.data.strftime("%d/%m/%Y"), "Estratto": m.testo[:60],
