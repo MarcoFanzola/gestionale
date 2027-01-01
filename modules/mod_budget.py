@@ -2163,8 +2163,10 @@ def leggi_file_movimenti(file) -> pd.DataFrame:
     return df[["data", "descrizione", "importo", "metodo", "categoria", "note", "verso"]]
 
 
-def importa_movimenti(df: pd.DataFrame, origine: str = "import") -> tuple[int, int]:
-    """Inserisce i movimenti saltando quelli già presenti (stessa data, descrizione, importo e metodo)."""
+def importa_movimenti(df: pd.DataFrame, origine: str = "import", salta_uguali: bool = True) -> tuple[int, int]:
+    """Inserisce i movimenti saltando quelli già presenti (stessa data, descrizione, importo e metodo).
+    salta_uguali=False: dal Controllo estratti, dove l'abbinamento uno a uno ha già escluso quelli presenti
+    (due operazioni identiche lo stesso giorno, es. due biglietti da 194,98 €, sono entrambe vere)."""
     with db.connessione() as conn:
         for nome in set(df["metodo"]) - set(_ids("pat_metodi")):
             conn.execute("INSERT OR IGNORE INTO pat_metodi (nome, tipo, ordine, attivo) VALUES (?, 'Altro', 99, 1)",
@@ -2183,7 +2185,7 @@ def importa_movimenti(df: pd.DataFrame, origine: str = "import") -> tuple[int, i
                                                                                df["categoria"])])
     for r in df.itertuples():
         chiave = (r.data.isoformat(), r.descrizione, round(r.importo, 2), mid[r.metodo])
-        if esistenti[chiave] > 0:
+        if salta_uguali and esistenti[chiave] > 0:
             esistenti[chiave] -= 1
             saltati += 1
             continue
@@ -2926,7 +2928,7 @@ def sezione_controllo(df: pd.DataFrame) -> None:
             da_importare = scelti.assign(note="Aggiunto dal controllo incrociato",
                                          verso=scelti["verso"].map(lambda x: "entrata" if "entrata" in x else "uscita"))[
                 ["data", "descrizione", "importo", "metodo", "categoria", "note", "verso", "banca"]]
-            n, saltati = importa_movimenti(da_importare, "controllo estratti")
+            n, saltati = importa_movimenti(da_importare, "controllo estratti", salta_uguali=False)
             _flash(f"Aggiunti {n} movimenti.", "➕")
             st.session_state["pc_v"] = v + 1
             st.rerun()
