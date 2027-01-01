@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -129,20 +130,30 @@ def _gemini(cfg: dict, documenti: list[tuple[str, bytes]]) -> str:
     modelli = [cfg.get("modello")] if cfg.get("modello") else []
     modelli += [m for m in cfg.get("modelli_gemini", []) if m not in modelli] or [ai.FORNITORI["gemini"]["modello"]]
     ultimo = None
-    for modello in modelli[:3]:
-        try:
-            ris = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{modello}:generateContent",
-                        corpo, {"x-goog-api-key": cfg["chiave"]})
-        except ErroreLettura as e:
-            ultimo = e
-            if str(e)[:3] in ("429", "404", "400", "403"):
-                continue
-            raise
-        cand = (ris.get("candidates") or [{}])[0]
-        testo = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts", [])
-                        if not p.get("thought"))
-        if testo.strip():
-            return testo
+    for modello in modelli[:4]:
+        for tentativo in range(3):
+            try:
+                ris = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{modello}:generateContent",
+                            corpo, {"x-goog-api-key": cfg["chiave"]})
+            except ErroreLettura as e:
+                ultimo = e
+                codice = str(e)[:3]
+                if codice in ("500", "502", "503", "504") and tentativo < 2:
+                    time.sleep(6 * (tentativo + 1))      # modello sovraccarico: riprova tra poco
+                    continue
+                if codice in ("429", "404", "400", "403", "500", "502", "503", "504"):
+                    break                                # passa al modello successivo
+                raise
+            cand = (ris.get("candidates") or [{}])[0]
+            testo = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts", [])
+                            if not p.get("thought"))
+            if testo.strip():
+                return testo
+            ultimo = ErroreLettura(f"Risposta vuota ({cand.get('finishReason', 'motivo sconosciuto')}).")
+            break
+    if ultimo and str(ultimo)[:3] in ("500", "502", "503", "504"):
+        raise ErroreLettura("Gemini è sovraccarico in questo momento (succede nel piano gratuito): "
+                            "riprova tra qualche minuto.")
     raise ultimo or ErroreLettura("Nessun modello Gemini disponibile.")
 
 
