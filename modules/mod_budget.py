@@ -1150,15 +1150,23 @@ def sezione_movimenti(df: pd.DataFrame) -> None:
         c1, c2 = st.columns([1, 4])
         if c1.button("💾 Salva modifiche", type="primary"):
             cid, mid = _ids("pat_categorie"), _ids("pat_metodi")
+            tipi = _mappa_tipi()
             with db.connessione() as conn:
-                for pos, _ in cambiate.items():
+                for pos, modifiche in cambiate.items():
                     r = modificata.iloc[int(pos)]
                     if r["elimina"]:
                         continue
+                    importo = float(r["importo"] or 0)
+                    # un'entrata spostata in una categoria di spesa (es. rimborso degli amici → Viaggi) deve
+                    # ridurre quella spesa, e viceversa: se cambia solo la categoria, l'importo cambia segno
+                    vecchia = tabella.iloc[int(pos)]["categoria"]
+                    if "categoria" in modifiche and "importo" not in modifiche \
+                            and segno_categoria(vecchia, tipi) != segno_categoria(r["categoria"], tipi):
+                        importo = -importo
                     conn.execute("""UPDATE pat_movimenti SET data=?, descrizione=?, importo=?, categoria_id=?,
                                     metodo_id=?, note=? WHERE id=?""",
                                  (pd.to_datetime(r["data"]).date().isoformat(), str(r["descrizione"]).upper(),
-                                  float(r["importo"] or 0), cid.get(r["categoria"]), mid.get(r["metodo"]),
+                                  importo, cid.get(r["categoria"]), mid.get(r["metodo"]),
                                   (r["note"] or None) if isinstance(r["note"], str) else None, int(r["id"])))
                 for i in da_eliminare:
                     conn.execute("DELETE FROM pat_movimenti WHERE id=?", (int(i),))
