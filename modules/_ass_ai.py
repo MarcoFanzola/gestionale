@@ -107,12 +107,27 @@ def _json(testo: str) -> dict:
         raise ErroreLettura("Il servizio AI ha restituito dati incompleti: riprova.") from e
 
 
+SOVRACCARICO = ("500", "502", "503", "504", "529")
+
+
+def _con_riprova(*args):
+    for tentativo in range(3):
+        try:
+            return _post(*args)
+        except ErroreLettura as e:
+            if str(e)[:3] not in SOVRACCARICO:
+                raise
+            if tentativo == 2:
+                raise ErroreLettura("Il servizio AI è sovraccarico in questo momento: riprova tra qualche minuto.") from e
+            time.sleep(6 * (tentativo + 1))
+
+
 def _claude(cfg: dict, documenti: list[tuple[str, bytes]]) -> str:
     contenuto = [{"type": "document", "title": nome,
                   "source": {"type": "base64", "media_type": "application/pdf",
                              "data": base64.b64encode(dati).decode()}} for nome, dati in documenti]
     contenuto.append({"type": "text", "text": "Estrai i dati di questa copertura nel formato richiesto."})
-    ris = _post("https://api.anthropic.com/v1/messages",
+    ris = _con_riprova("https://api.anthropic.com/v1/messages",
                 {"model": cfg.get("modello") or ai.FORNITORI["anthropic"]["modello"], "max_tokens": 8000,
                  "system": ISTRUZIONI, "messages": [{"role": "user", "content": contenuto}]},
                 {"x-api-key": cfg["chiave"], "anthropic-version": "2023-06-01"})
@@ -138,10 +153,10 @@ def _gemini(cfg: dict, documenti: list[tuple[str, bytes]]) -> str:
             except ErroreLettura as e:
                 ultimo = e
                 codice = str(e)[:3]
-                if codice in ("500", "502", "503", "504") and tentativo < 2:
+                if codice in SOVRACCARICO and tentativo < 2:
                     time.sleep(6 * (tentativo + 1))      # modello sovraccarico: riprova tra poco
                     continue
-                if codice in ("429", "404", "400", "403", "500", "502", "503", "504"):
+                if codice in ("429", "404", "400", "403", *SOVRACCARICO):
                     break                                # passa al modello successivo
                 raise
             cand = (ris.get("candidates") or [{}])[0]
@@ -151,7 +166,7 @@ def _gemini(cfg: dict, documenti: list[tuple[str, bytes]]) -> str:
                 return testo
             ultimo = ErroreLettura(f"Risposta vuota ({cand.get('finishReason', 'motivo sconosciuto')}).")
             break
-    if ultimo and str(ultimo)[:3] in ("500", "502", "503", "504"):
+    if ultimo and str(ultimo)[:3] in SOVRACCARICO:
         raise ErroreLettura("Gemini è sovraccarico in questo momento (succede nel piano gratuito): "
                             "riprova tra qualche minuto.")
     raise ultimo or ErroreLettura("Nessun modello Gemini disponibile.")
