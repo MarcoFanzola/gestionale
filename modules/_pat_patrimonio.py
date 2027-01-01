@@ -9,7 +9,7 @@ import json
 import re
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import altair as alt
 import pandas as pd
@@ -41,6 +41,13 @@ CREATE TABLE IF NOT EXISTS pat_valori (
     creato       TEXT DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_pat_valori ON pat_valori(istituto_id, data);
+CREATE TABLE IF NOT EXISTS pat_fine_anno (      -- anni passati dal tuo Excel (anche banche chiuse)
+    anno      INTEGER NOT NULL,
+    data      TEXT NOT NULL,
+    istituto  TEXT NOT NULL,
+    voce      TEXT NOT NULL,
+    valore    REAL NOT NULL
+);
 """
 
 
@@ -1038,6 +1045,168 @@ def _storico() -> None:
                 st.rerun()
 
 
+# --------------------------------------------------------------------------
+# Patrimonio a fine anno
+# --------------------------------------------------------------------------
+def _fine_anno_app() -> pd.DataFrame:
+    """Per ogni anno concluso (o appena concluso) e ogni istituto: la fotografia più vicina al 31/12, presa
+    tra ottobre e il 10 gennaio dopo (le fotografie di fine anno si caricano spesso nei primi giorni)."""
+    df = valori_df()
+    if df.empty:
+        return pd.DataFrame(columns=["anno", "data", "istituto", "voce", "valore"])
+    oggi = date.today()
+    righe = []
+    for anno in range(df["data"].dt.year.min(), oggi.year + 1):
+        if oggi < date(anno, 12, 28):
+            continue
+        da, a = pd.Timestamp(anno, 10, 1), pd.Timestamp(anno + 1, 1, 10)
+        x = df[(df["data"] >= da) & (df["data"] <= a)]
+        if x.empty:
+            continue
+        ultime = x.groupby("istituto")["data"].max()
+        x = x[x["data"] == x["istituto"].map(ultime)]
+        g = x.groupby(["istituto", "data", "voce"])["valore"].sum().reset_index()
+        g["anno"] = anno
+        righe.append(g)
+    return pd.concat(righe, ignore_index=True) if righe else \
+        pd.DataFrame(columns=["anno", "data", "istituto", "voce", "valore"])
+
+
+def fine_anno() -> pd.DataFrame:
+    """Fotografie di fine anno: quelle dell'app e, per gli anni o le banche che l'app non ha, quelle del tuo
+    Excel. -> anno, data, istituto, voce, valore, fonte."""
+    app = _fine_anno_app().assign(fonte="app")
+    xls = db.leggi_df("SELECT anno, data, istituto, voce, valore FROM pat_fine_anno")
+    if not xls.empty:
+        xls["data"] = pd.to_datetime(xls["data"])
+        gia = set(zip(app["anno"], app["istituto"]))
+        xls = xls[[(a, i) not in gia for a, i in zip(xls["anno"], xls["istituto"])]].assign(fonte="Excel")
+        app = pd.concat([app, xls], ignore_index=True)
+    return app
+
+
+def _anno_di(d: date) -> int | None:
+    """Anno di cui una data è la fine (entro 45 giorni dal 31/12), altrimenti None."""
+    for anno in (d.year, d.year - 1):
+        if abs((d - date(anno, 12, 31)).days) <= 45:
+            return anno
+    return None
+
+
+def _importa_fine_anno() -> None:
+    with st.expander("📜 Aggiungi gli anni passati dal tuo Excel"):
+        st.caption("Il tuo file *Patrimonio Totale* (una colonna per data): prendo le colonne di fine anno "
+                   "(entro 45 giorni dal 31/12), comprese le banche che hai chiuso. Non cambiano il patrimonio di "
+                   "oggi; per gli anni in cui l'app ha già le sue fotografie valgono quelle dell'app.")
+        v = st.session_state.setdefault("pp_fa_v", 0)
+        file = st.file_uploader("Excel del patrimonio", type=["xlsx", "xls"], key=f"pp_fa_{v}")
+        if not file:
+            return
+        try:
+            letto = leggi_excel_storico(file)
+        except Exception as e:
+            st.error(f"Non riesco a leggere il file: {e}")
+            return
+        righe = []
+        for d, per_ist in letto["date"].items():
+            anno = _anno_di(d)
+            if anno is None:
+                continue
+            for ist, voci in per_ist.items():
+                for voce in voci:
+                    valore = voce[2] / letto["cambi"][d].get(voce[3], 1) if voce[3] != "EUR" else voce[2]
+                    righe.append({"anno": anno, "data": d, "istituto": ist, "voce": voce[0], "valore": valore})
+        if not righe:
+            st.warning("Nel file non trovo colonne di fine anno.")
+            return
+        t = pd.DataFrame(righe)
+        # se per un anno ci sono più colonne vicine al 31/12, tengo la più vicina
+        t["dist"] = [abs((d - date(a, 12, 31)).days) for d, a in zip(t["data"], t["anno"])]
+        migliore = t.groupby("anno")["dist"].min()
+        t = t[t["dist"] == t["anno"].map(migliore)].drop(columns="dist")
+        riep = t.groupby(["anno", "data"])["valore"].sum().reset_index()
+        st.caption("Anni trovati: " + " · ".join(f"**{r.anno}** ({r.data:%d/%m/%Y}) {_euro0(r.valore)}"
+                                                for r in riep.itertuples()))
+        if st.button(f"⬆️ Salva {len(riep)} anni", type="primary", key=f"pp_fa_ok_{v}"):
+            with db.connessione() as conn:
+                conn.executemany("DELETE FROM pat_fine_anno WHERE anno=?", [(int(a),) for a in riep["anno"]])
+                conn.executemany("INSERT INTO pat_fine_anno (anno, data, istituto, voce, valore) VALUES (?,?,?,?,?)",
+                                 [(int(r.anno), r.data.isoformat(), r.istituto, r.voce, float(r.valore))
+                                  for r in t.itertuples()])
+            st.session_state["pp_fa_v"] = v + 1
+            st.rerun()
+
+
+def _sezione_fine_anno() -> None:
+    st.markdown("##### 📅 Patrimonio a fine anno")
+    fa = fine_anno()
+    if fa.empty:
+        st.caption("Comparirà dopo la prima fotografia di fine anno.")
+        _importa_fine_anno()
+        return
+    anni = sorted(fa["anno"].unique())
+    # grafico: barre impilate per tipo, con il totale sopra
+    per_voce = fa.groupby(["anno", "voce"])["valore"].sum().reset_index()
+    per_voce["anno"] = per_voce["anno"].astype(str)
+    tot = fa.groupby("anno")["valore"].sum()
+    liq = fa[fa["voce"] == "Liquidità"].groupby("anno")["valore"].sum().reindex(anni).fillna(0)
+    etich = pd.DataFrame({"anno": [str(a) for a in anni], "totale": [tot[a] for a in anni],
+                          "testo": [f"{tot[a] / 1e6:.2f} M".replace(".", ",") if tot[a] >= 1e6
+                                    else f"{tot[a] / 1e3:.0f} k" for a in anni]})
+    barre = alt.Chart(per_voce).mark_bar().encode(
+        x=alt.X("anno:N", title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("sum(valore):Q", title="€", axis=alt.Axis(format=",.0f")),
+        color=alt.Color("voce:N", scale=alt.Scale(domain=VOCI, range=COLORI), legend=alt.Legend(title=None),
+                        sort=VOCI),
+        order=alt.Order("ordine:Q"),
+        tooltip=[alt.Tooltip("anno:N", title="Anno"), alt.Tooltip("voce:N", title="Tipo"),
+                 alt.Tooltip("valore:Q", title="€", format=",.0f")]
+    ).transform_calculate(ordine=f"indexof({json.dumps(VOCI)}, datum.voce)")
+    testi = alt.Chart(etich).mark_text(dy=-8, fontSize=12, fontWeight="bold", color="#1b2440").encode(
+        x="anno:N", y="totale:Q", text="testo:N")
+    st.altair_chart((barre + testi).properties(height=320), width="stretch")
+
+    # tabella per anno
+    righe, prec, anno_prec = [], None, None
+    date_ = fa.groupby("anno").agg(dal=("data", "min"), al=("data", "max"))
+    for a in anni:
+        t, l = float(tot[a]), float(liq[a])
+        vecchie = fa[(fa["anno"] == a) & (fa["data"] < pd.Timestamp(a, 12, 20))]
+        note = ", ".join(f"{i} al {d:%d/%m}" for i, d in vecchie.groupby("istituto")["data"].max().items())
+        righe.append({"Anno": str(a), "Liquidità": l, "Investito": t - l, "Totale": t,
+                      "Variazione €": None if prec is None else t - prec,
+                      "Variazione %": None if not prec else t / prec - 1,
+                      "Rispetto al": "" if anno_prec is None else str(anno_prec),
+                      "Fotografie": ("tutte al 31/12" if not note else "prima del 31/12: " + note)})
+        prec, anno_prec = t, a
+    euro = st.column_config.NumberColumn(format="euro")
+    st.dataframe(pd.DataFrame(righe[::-1]), hide_index=True, width="stretch",
+                 column_config={"Liquidità": euro, "Investito": euro, "Totale": euro, "Variazione €": euro,
+                                "Variazione %": st.column_config.NumberColumn(format="percent")})
+
+    # liquidità per banca
+    with st.expander("💧 Liquidità di ogni banca a fine anno"):
+        lb = fa[fa["voce"] == "Liquidità"].pivot_table(index="anno", columns="istituto", values="valore",
+                                                          aggfunc="sum").reindex(anni)
+        lb = lb.loc[:, lb.notna().any()].fillna(0)
+        lb["Totale"] = lb.sum(axis=1)
+        lb.index = lb.index.astype(str)
+        st.dataframe(lb.iloc[::-1].reset_index().rename(columns={"anno": "Anno"}), hide_index=True, width="stretch",
+                     column_config={c: euro for c in lb.columns})
+        graf = alt.Chart(fa[fa["voce"] == "Liquidità"].assign(anno=lambda d: d["anno"].astype(str))).mark_bar().encode(
+            x=alt.X("anno:N", title=None, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("sum(valore):Q", title="Liquidità €", axis=alt.Axis(format=",.0f")),
+            color=alt.Color("istituto:N", legend=alt.Legend(title=None)),
+            tooltip=[alt.Tooltip("anno:N", title="Anno"), alt.Tooltip("istituto:N", title="Banca"),
+                     alt.Tooltip("sum(valore):Q", title="€", format=",.0f")])
+        st.altair_chart(graf.properties(height=260), width="stretch")
+    mancano = [a for a in range(anni[0], anni[-1] + 1) if a not in anni]
+    st.caption("Per gli anni in cui l'app ha le sue fotografie valgono quelle (polizze al valore di riscatto); per "
+               "gli altri i valori del tuo Excel."
+               + (f" Anni senza una fotografia di fine anno: {', '.join(map(str, mancano))}." if mancano else ""))
+    _importa_fine_anno()
+
+
 def sezione_patrimonio() -> None:
     with db.connessione() as conn:
         init_db(conn)
@@ -1046,6 +1215,8 @@ def sezione_patrimonio() -> None:
         st.info("Nessun valore ancora registrato. Inizia caricando il file *Patrimonio totale* di Fineco qui sotto.")
     else:
         _riepilogo(df)
+        st.divider()
+        _sezione_fine_anno()
         st.divider()
     _aggiorna()
     _storico()
