@@ -400,14 +400,15 @@ def sezione_coperture():
         righe = df[df["area"] == a]
         n = npol[a]
         if n > 1 and a in CUMULABILI:
-            sfondo, stato = "#eef7ee", ("<b style='color:#1e6b2e'>🟢 Doppia copertura: si somma</b><br>"
+            sfondo, stato = "#eef7ee", (f"<b style='color:#1e6b2e'>🟢 Copertura multipla ({n} polizze): si somma</b><br>"
                                         "<span class='ass-nota'>Indennizzo a somma fissa: in caso di sinistro "
                                         "ricevi l'importo da ciascuna polizza.</span>")
         elif n > 1:
-            sfondo, stato = "#fff4e0", ("<b style='color:#8a5300'>🟠 Doppia copertura: non si somma</b><br>"
+            altre, tutte = ("l'altra", "entrambe") if n == 2 else ("le altre", f"tutte e {n}")
+            sfondo, stato = "#fff4e0", (f"<b style='color:#8a5300'>🟠 Copertura multipla ({n} polizze): non si somma</b><br>"
                                         "<span class='ass-nota'>Rimborso del danno o della spesa: non ricevi "
-                                        "più del costo sostenuto. Puoi chiedere a una polizza e usare l'altra per "
-                                        "franchigie e scoperti. Valuta se ti servono entrambe.</span>")
+                                        f"più del costo sostenuto. Puoi chiedere a una polizza e usare {altre} per "
+                                        f"franchigie e scoperti. Valuta se ti servono {tutte}.</span>")
         else:
             sfondo, stato = "#ffffff", "<span style='color:#555'>Una polizza</span>"
         chi = ""
