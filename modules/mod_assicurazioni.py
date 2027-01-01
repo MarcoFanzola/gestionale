@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS ass_documenti (
 TIPI = ["Personale", "Aziendale", "Carta di credito"]
 FRAZ = ["", "Annuale", "Semestrale", "Trimestrale", "Mensile", "Unico"]
 STATI = ["Attiva", "Disdetta inviata", "Chiusa"]
-SEZIONI = ["📅 Scadenziario", "📄 Polizze", "➕ Carica polizza"]
+SEZIONI = ["📅 Scadenziario", "🧩 Coperture", "📄 Polizze", "➕ Carica polizza"]
 CARTELLA = db.ARCHIVIO_DIR / "polizze"
 AVVISO_GIORNI = 60          # da quanti giorni prima del termine di disdetta mostrare l'avviso
 
@@ -348,6 +348,96 @@ def sezione_scadenziario():
                "lo scadenziario mostra quello del rinnovo successivo.")
 
 
+# --------------------------------------------------------------------------
+# Mappa delle coperture
+# --------------------------------------------------------------------------
+# Garanzie "a somma fissa": l'indennizzo è un importo stabilito, quindi più polizze si sommano.
+CUMULABILI = {"Infortuni", "Invalidità permanente", "Caso morte (vita)", "Malattie gravi",
+              "Diaria e inabilità temporanea", "Viaggio: infortuni in viaggio",
+              "Long Term Care / non autosufficienza", "Previdenza"}
+# Aree da tenere d'occhio: se mancano, lo segnaliamo come "scoperto".
+ESSENZIALI = ["Rimborso spese mediche", "Ricovero e interventi", "Infortuni", "Invalidità permanente",
+              "Caso morte (vita)", "RC privata / capofamiglia", "Tutela legale", "Casa e abitazione",
+              "Viaggio: spese mediche all'estero", "Viaggio: annullamento", "Viaggio: bagaglio",
+              "Long Term Care / non autosufficienza"]
+ICONE_TIPO = {"Personale": "👤", "Aziendale": "🏢", "Carta di credito": "💳"}
+
+
+def mappa_coperture() -> pd.DataFrame:
+    return db.leggi_df(
+        "SELECT c.area, c.garanzia, c.massimale, c.franchigia, c.note, p.id AS polizza_id, p.compagnia, "
+        "p.prodotto, p.tipo, p.stato FROM ass_coperture c JOIN ass_polizze p ON p.id = c.polizza_id "
+        "WHERE p.stato != 'Chiusa' ORDER BY c.area, p.compagnia")
+
+
+def _nome_polizza(r) -> str:
+    prodotto = (r.get("prodotto") or "").strip()
+    return f"{r['compagnia']}" + (f" · {prodotto}" if prodotto else "")
+
+
+def sezione_coperture():
+    df = mappa_coperture()
+    if df.empty:
+        st.info("Nessuna copertura ancora: carica le polizze da **➕ Carica polizza**.")
+        return
+    df = df.fillna("")
+    ordine = {a: i for i, a in enumerate(lettore.AREE)}
+    aree = sorted(df["area"].unique(), key=lambda a: ordine.get(a, 999))
+    npol = df.groupby("area")["polizza_id"].nunique()
+    doppie = [a for a in aree if npol[a] > 1]
+    scoperte = [a for a in ESSENZIALI if a not in aree]
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Aree coperte", len(aree))
+    c2.metric("Con più polizze", len(doppie))
+    c3.metric("Aree importanti scoperte", len(scoperte))
+
+    solo_doppie = st.toggle("Mostra solo le aree coperte da più polizze", key="ass_solo_doppie")
+    corpo = ""
+    for a in aree:
+        if solo_doppie and a not in doppie:
+            continue
+        righe = df[df["area"] == a]
+        n = npol[a]
+        if n > 1 and a in CUMULABILI:
+            sfondo, stato = "#eef7ee", ("<b style='color:#1e6b2e'>🟢 Doppia copertura: si somma</b><br>"
+                                        "<span class='ass-nota'>Indennizzo a somma fissa: in caso di sinistro "
+                                        "ricevi l'importo da ciascuna polizza.</span>")
+        elif n > 1:
+            sfondo, stato = "#fff4e0", ("<b style='color:#8a5300'>🟠 Doppia copertura: non si somma</b><br>"
+                                        "<span class='ass-nota'>Rimborso del danno o della spesa: non ricevi "
+                                        "più del costo sostenuto. Puoi chiedere a una polizza e usare l'altra per "
+                                        "franchigie e scoperti. Valuta se ti servono entrambe.</span>")
+        else:
+            sfondo, stato = "#ffffff", "<span style='color:#555'>Una polizza</span>"
+        chi = ""
+        for _, r in righe.iterrows():
+            dettagli = " · ".join(x for x in (
+                f"<b>{html.escape(r['massimale'])}</b>" if r["massimale"] else "",
+                f"franchigia {html.escape(r['franchigia'])}" if r["franchigia"] else "") if x)
+            chi += (f"<div class='ass-pol'>{ICONE_TIPO.get(r['tipo'], '')} <b>{html.escape(_nome_polizza(r))}</b>"
+                    f"{' (disdetta inviata)' if r['stato'] == 'Disdetta inviata' else ''}<br>"
+                    f"{html.escape(r['garanzia'])}{' — ' + dettagli if dettagli else ''}"
+                    + (f"<br><span class='ass-nota'>{html.escape(r['note'])}</span>" if r["note"] else "")
+                    + "</div>")
+        corpo += (f"<tr style='background:{sfondo}'><td><b>{html.escape(a)}</b></td>"
+                  f"<td>{chi}</td><td>{stato}</td></tr>")
+    st.html(f"""<style>
+      .ass-t {{ width:100%; border-collapse:collapse; font-size:.92rem; font-family:inherit }}
+      .ass-t th {{ text-align:left; color:#555; font-weight:600; border-bottom:2px solid #ddd; padding:.45rem }}
+      .ass-t td {{ padding:.55rem .45rem; border-bottom:1px solid #e6e6e6; vertical-align:top }}
+      .ass-pol {{ margin-bottom:.45rem }} .ass-pol:last-child {{ margin-bottom:0 }}
+      .ass-nota {{ color:#666; font-size:.85em }}
+    </style>
+    <table class='ass-t'><tr><th style='width:20%'>Area</th><th>Chi ti copre</th><th style='width:26%'>Sovrapposizione</th></tr>
+    {corpo}</table>""")
+    st.caption("👤 polizza personale · 🏢 aziendale · 💳 carta di credito. Con più polizze sullo stesso rischio, "
+               "in caso di sinistro va comunicato a ciascuna compagnia che esistono le altre.")
+    if scoperte:
+        st.markdown("**Aree importanti senza copertura**")
+        st.warning(" · ".join(scoperte) + "  \nNon è detto che ti servano tutte: è solo un promemoria da valutare.")
+
+
 def sezione_polizze():
     elenco = polizze()
     if not elenco:
@@ -485,5 +575,5 @@ def render():
         st.session_state.pop("ass_sezione")
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="ass_sezione", label_visibility="collapsed")
     st.divider()
-    {"📅 Scadenziario": sezione_scadenziario, "📄 Polizze": sezione_polizze,
+    {"📅 Scadenziario": sezione_scadenziario, "🧩 Coperture": sezione_coperture, "📄 Polizze": sezione_polizze,
      "➕ Carica polizza": sezione_carica}[sezione]()
