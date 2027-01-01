@@ -1137,6 +1137,34 @@ def _importa_fine_anno() -> None:
             st.rerun()
 
 
+def _tabella_fine_anno(righe: list[dict]) -> str:
+    """Tabella anni in HTML, con la colonna del patrimonio totale in grassetto."""
+    from html import escape
+
+    def perc(x):
+        return "" if x is None else f"{x:+.1%}".replace(".", ",")
+    corpo = "".join(
+        f"<tr><td class='fa-anno'>{r['Anno']}</td><td>{_euro0(r['Liquidità'])}</td><td>{_euro0(r['Investito'])}</td>"
+        f"<td class='fa-tot'>{_euro0(r['Totale'])}</td>"
+        f"<td>{'' if r['Variazione €'] is None else _euro0(r['Variazione €'])}</td>"
+        f"<td>{perc(r['Variazione %'])}</td><td class='fa-txt'>{r['Rispetto al']}</td>"
+        f"<td class='fa-txt fa-note'>{escape(r['Fotografie'])}</td></tr>" for r in righe)
+    return f"""<style>
+      .fa-wrap {{ overflow-x: auto; border: 1px solid rgba(49,51,63,.12); border-radius: .5rem; }}
+      .fa {{ border-collapse: collapse; width: 100%; font-size: .875rem; font-family: "Source Sans Pro", sans-serif; }}
+      .fa th, .fa td {{ padding: .45rem .7rem; border-bottom: 1px solid rgba(49,51,63,.08); text-align: right;
+                        white-space: nowrap; font-variant-numeric: tabular-nums; }}
+      .fa th {{ font-weight: 600; color: #444; background: #fafafa; }}
+      .fa .fa-anno, .fa .fa-txt {{ text-align: left; }}
+      .fa .fa-note {{ white-space: normal; color: #666; font-size: .8rem; min-width: 18rem; }}
+      .fa .fa-tot {{ font-weight: 700; background: #faf4f6; }}
+    </style>
+    <div class="fa-wrap"><table class="fa"><thead><tr><th class="fa-anno">Anno</th><th>Liquidità</th>
+    <th>Investito</th><th class="fa-tot">Totale</th><th>Variazione €</th><th>Variazione %</th>
+    <th class="fa-txt">Rispetto al</th><th class="fa-txt">Fotografie</th></tr></thead>
+    <tbody>{corpo}</tbody></table></div>"""
+
+
 def _sezione_fine_anno() -> None:
     st.markdown("##### 📅 Patrimonio a fine anno")
     fa = fine_anno()
@@ -1180,9 +1208,7 @@ def _sezione_fine_anno() -> None:
                       "Fotografie": ("tutte al 31/12" if not note else "prima del 31/12: " + note)})
         prec, anno_prec = t, a
     euro = st.column_config.NumberColumn(format="euro")
-    st.dataframe(pd.DataFrame(righe[::-1]), hide_index=True, width="stretch",
-                 column_config={"Liquidità": euro, "Investito": euro, "Totale": euro, "Variazione €": euro,
-                                "Variazione %": st.column_config.NumberColumn(format="percent")})
+    st.html(_tabella_fine_anno(righe[::-1]))
 
     # liquidità per banca
     with st.expander("💧 Liquidità di ogni banca a fine anno"):

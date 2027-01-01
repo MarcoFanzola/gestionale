@@ -60,6 +60,24 @@ PAGINA_INBOX = "__inbox__"
 PAGINA_HOME = "__home__"
 ORDINE_INBOX = 50   # nel menu e nella pagina iniziale: prima della Cantina Vini
 
+# App installata sul PC (finestra propria): si apre sempre a tutto schermo. Windows a volte ignora
+# «Esegui: ingrandita» per le app web installate, quindi la finestra si allarga da sola una volta per sessione.
+if not st.session_state.get("_finestra_grande"):
+    st.session_state["_finestra_grande"] = True
+    import streamlit.components.v1 as _componenti
+    _componenti.html("""<script>
+      try {
+        const w = window.top;
+        const app = w.matchMedia('(display-mode: standalone)').matches ||
+                    w.matchMedia('(display-mode: window-controls-overlay)').matches;
+        const mobile = /Android|iPhone|iPad/i.test(w.navigator.userAgent);
+        if (app && !mobile && w.outerWidth < w.screen.availWidth - 40) {
+          w.moveTo(w.screen.availLeft || 0, w.screen.availTop || 0);
+          w.resizeTo(w.screen.availWidth, w.screen.availHeight);
+        }
+      } catch (e) {}
+    </script>""", height=0)
+
 # Versione online: accesso con Google riservato alle email autorizzate (sul PC non fa nulla)
 accesso.richiedi_accesso(_ICONA)
 
