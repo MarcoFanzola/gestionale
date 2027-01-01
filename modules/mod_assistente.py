@@ -32,7 +32,9 @@ import database as _db
 # Sul PC: nella cartella utente, fuori da OneDrive. Online: sul disco privato dei dati.
 FILE_CONFIG = (_db.DATA_DIR / ".impostazioni" / "assistente.json" if _db.IN_CLOUD
                else Path.home() / ".gestionale" / "assistente.json")
-TIMEOUT = 120
+TIMEOUT = 90            # attesa massima per una singola risposta
+TEMPO_MAX = 150         # attesa massima complessiva di una domanda (tentativi compresi)
+_scadenza = {"fine": 0.0}
 
 FORNITORI = {
     "gemini": {"nome": "Google Gemini (piano gratuito)", "link": "https://aistudio.google.com/apikey",
@@ -108,18 +110,25 @@ def contesto_app() -> str:
 # --------------------------------------------------------------------------
 # Chiamate HTTP ai servizi AI
 # --------------------------------------------------------------------------
-SOVRACCARICO = ("500", "502", "503", "504", "529")
+SOVRACCARICO = ("500", "502", "503", "504", "529", "TMO")
 
 
 class ErroreAI(Exception):
     pass
 
 
+def _restante() -> float:
+    return _scadenza["fine"] - time.monotonic() if _scadenza["fine"] else TIMEOUT
+
+
 def _post(url: str, corpo: dict, intestazioni: dict) -> dict:
+    attesa = min(TIMEOUT, _restante())
+    if attesa < 10:
+        raise ErroreAI("TMO: tempo esaurito")
     req = urllib.request.Request(url, data=json.dumps(corpo).encode("utf-8"), method="POST",
                                  headers={"Content-Type": "application/json", **intestazioni})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=attesa) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         try:
@@ -129,7 +138,11 @@ def _post(url: str, corpo: dict, intestazioni: dict) -> dict:
             msg = e.reason
         raise ErroreAI(f"{e.code}: {msg}") from e
     except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            raise ErroreAI("TMO: nessuna risposta in tempo") from e
         raise ErroreAI(f"Connessione non riuscita: {e.reason}") from e
+    except (TimeoutError, OSError, ValueError) as e:   # risposta lenta, connessione interrotta o illeggibile
+        raise ErroreAI("TMO: nessuna risposta in tempo") from e
 
 
 def modelli_gemini(chiave: str) -> list[str]:
@@ -168,13 +181,15 @@ def _chiedi_gemini(cfg: dict, sistema: str, storia: list[dict]) -> tuple[str, st
     ultimo = None
     for modello in modelli[:4]:
         for tentativo in range(3):
+            if _restante() < 15:
+                break
             try:
                 ris = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{modello}:generateContent",
                             corpo, {"x-goog-api-key": cfg["chiave"]})
             except ErroreAI as e:
                 ultimo = e
                 codice = str(e)[:3]
-                if codice in SOVRACCARICO and tentativo < 2:
+                if codice in SOVRACCARICO and codice != "TMO" and tentativo < 2 and _restante() > 45:
                     time.sleep(5 * (tentativo + 1))   # modello sovraccarico: riprova tra poco
                     continue
                 if codice in ("429", "404", "400", "403", *SOVRACCARICO):
@@ -188,8 +203,8 @@ def _chiedi_gemini(cfg: dict, sistema: str, storia: list[dict]) -> tuple[str, st
             ultimo = ErroreAI(f"Risposta vuota ({cand.get('finishReason', 'motivo sconosciuto')}).")
             break
     if ultimo and str(ultimo)[:3] in SOVRACCARICO:
-        raise ErroreAI("Gemini è sovraccarico in questo momento (succede nel piano gratuito): "
-                       "riprova tra qualche minuto.")
+        raise ErroreAI("Gemini è sovraccarico o troppo lento in questo momento (succede nel piano "
+                       "gratuito): riprova tra qualche minuto.")
     raise ultimo or ErroreAI("Nessun modello Gemini disponibile.")
 
 
@@ -201,8 +216,9 @@ def _con_riprova(funzione, *args):
         except ErroreAI as e:
             if str(e)[:3] not in SOVRACCARICO:
                 raise
-            if tentativo == 2:
-                raise ErroreAI("Il servizio AI è sovraccarico in questo momento: riprova tra qualche minuto.") from e
+            if tentativo == 2 or _restante() < 40:
+                raise ErroreAI("Il servizio AI è sovraccarico o lento in questo momento: "
+                               "riprova tra qualche minuto.") from e
             time.sleep(5 * (tentativo + 1))
 
 
@@ -219,11 +235,19 @@ def _chiedi_claude(cfg: dict, sistema: str, storia: list[dict]) -> tuple[str, st
     return testo, modello
 
 
+def _con_scadenza(funzione, *args):
+    """Esegue una richiesta all'AI con un tempo massimo complessivo."""
+    _scadenza["fine"] = time.monotonic() + TEMPO_MAX
+    try:
+        return funzione(*args)
+    finally:
+        _scadenza["fine"] = 0.0
+
+
 def chiedi(cfg: dict, storia: list[dict]) -> tuple[str, str]:
     sistema = ISTRUZIONI + "\n\n=== DATI DELL'APP ===\n" + contesto_app()
-    if cfg.get("fornitore") == "anthropic":
-        return _chiedi_claude(cfg, sistema, storia)
-    return _chiedi_gemini(cfg, sistema, storia)
+    funzione = _chiedi_claude if cfg.get("fornitore") == "anthropic" else _chiedi_gemini
+    return _con_scadenza(funzione, cfg, sistema, storia)
 
 
 # --------------------------------------------------------------------------
@@ -362,7 +386,8 @@ Rispondi SOLO con un oggetto JSON, senza altro testo, con queste chiavi:
 "commento": "spiegazione breve in italiano di cosa hai corretto o perché è corretto; dì se non sei sicuro"}}"""
     sistema = "Sei un esperto sommelier e conosci i produttori e le denominazioni di vino di tutto il mondo."
     storia = [{"ruolo": "user", "testo": domanda}]
-    testo, modello = (_chiedi_claude if cfg.get("fornitore") == "anthropic" else _chiedi_gemini)(cfg, sistema, storia)
+    testo, modello = _con_scadenza(_chiedi_claude if cfg.get("fornitore") == "anthropic" else _chiedi_gemini,
+                                   cfg, sistema, storia)
     m = re.search(r"\{.*\}", testo, re.S)
     if not m:
         raise ErroreAI("Risposta non leggibile.")
