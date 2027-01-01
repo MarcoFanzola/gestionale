@@ -70,7 +70,7 @@ def apri_finestra() -> None:
             # profilo dedicato: la finestra dell'app è un processo separato, così le opzioni valgono sempre
             # (niente proposta di traduzione, niente schermate di benvenuto)
             profilo = Path(os.environ.get("LOCALAPPDATA", str(BASE))) / "Gestionale" / "finestra_app"
-            subprocess.Popen([browser, f"--app={URL}", "--window-size=1500,950", f"--user-data-dir={profilo}",
+            subprocess.Popen([browser, f"--app={URL}", "--start-maximized", f"--user-data-dir={profilo}",
                               "--lang=it", "--disable-features=Translate,TranslateUI,msTranslate,msEdgeTranslate",
                               "--no-first-run", "--no-default-browser-check", "--disable-sync"],
                              creationflags=NESSUNA_FINESTRA if os.name == "nt" else 0)
