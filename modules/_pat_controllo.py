@@ -561,9 +561,11 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
             return {"Entrata", "Giroconto", "Spesa corrente", "Tasse", "Assicurazione"}
         return {"Spesa corrente", "Tasse", "Assicurazione"}
 
-    def migliore(m: MovBanca, tolleranza: float, giorni: int):
+    def migliore(m: MovBanca, tolleranza: float, giorni: int, stesso_metodo: bool = False):
         cand = a.loc[list(liberi)]
         cand = cand[cand["tipo"].isin(tipi_ammessi(m))]
+        if stesso_metodo:
+            cand = cand[cand["metodo"].isin(m.metodi_match)]
         cand = cand[(cand["netto"] - m.importo).abs() <= tolleranza]
         cand = cand[cand["giorno"].map(lambda d: abs((d - m.data).days) <= giorni)]
         if cand.empty:
@@ -577,18 +579,26 @@ def abbina(banca: list[MovBanca], app: pd.DataFrame) -> dict:
                      + (cand["netto"] - m.importo).abs())
         return punteggio.idxmin()
 
-    for m in sorted(attivi, key=lambda x: x.data):            # 1° giro: stesso importo
-        tolleranza = max(0.015, abs(m.importo) * m.extra.get("tolleranza", 0))
-        k = migliore(m, tolleranza, TOLLERANZA_GIORNI)
-        # importi convertiti da altra valuta: con la tolleranza più larga accetto solo lo stesso metodo
-        if k is not None and tolleranza > 0.015 and abs(a.at[k, "netto"] - m.importo) > 0.015 \
-                and a.at[k, "metodo"] not in m.metodi_match:
-            k = None
-        if k is None:
-            restanti.append(m)
-        else:
-            liberi.discard(k)
-            abbinati.append((m, a.loc[k]))
+    # 1° giro: stesso importo e stesso metodo di pagamento, per TUTTI gli estratti. Solo dopo (2° giro) si
+    # accetta un metodo diverso (spesa registrata con la carta sbagliata), entro 3 giorni: così un movimento
+    # di una banca non «ruba» quello di un'altra banca con lo stesso importo negli stessi giorni.
+    da_fare = sorted(attivi, key=lambda x: x.data)
+    for giro in (1, 2):
+        rimasti = []
+        for m in da_fare:
+            tolleranza = max(0.015, abs(m.importo) * m.extra.get("tolleranza", 0))
+            k = migliore(m, tolleranza, TOLLERANZA_GIORNI if giro == 1 else 3, stesso_metodo=giro == 1)
+            # importi convertiti da altra valuta: con la tolleranza più larga accetto solo lo stesso metodo
+            if k is not None and tolleranza > 0.015 and abs(a.at[k, "netto"] - m.importo) > 0.015 \
+                    and a.at[k, "metodo"] not in m.metodi_match:
+                k = None
+            if k is None:
+                rimasti.append(m)
+            else:
+                liberi.discard(k)
+                abbinati.append((m, a.loc[k]))
+        da_fare = rimasti
+    restanti = da_fare
     def in_valuta(m: MovBanca):
         """Spesa registrata a mano in un'altra valuta (convertita al cambio BCE): l'addebito effettivo in euro
         può differire di qualche punto per il cambio della banca e le commissioni."""

@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import re
 from collections import Counter
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import altair as alt
 import pandas as pd
@@ -965,7 +965,7 @@ def doppioni_esistenti() -> pd.DataFrame:
     """Coppie di movimenti già registrati che sembrano la stessa operazione: stesso importo e verso, data entro
     3 giorni. Sono escluse le coppie entrambe dello storico importato dal tuo Excel (lì le spese uguali vicine
     sono reali, es. due caffè) e quelle arrivate nella stessa importazione (un estratto elenca operazioni
-    distinte, es. tre PAC da 200 € lo stesso giorno)."""
+    distinte, es. tre PAC da 200 € lo stesso giorno) e quelle ritrovate entrambe negli estratti."""
     return db.leggi_df(f"""
         SELECT a.id AS id_a, a.data AS data_a, a.descrizione AS desc_a, ma.nome AS metodo_a, a.origine AS origine_a,
                b.id AS id_b, b.data AS data_b, b.descrizione AS desc_b, mb.nome AS metodo_b, b.origine AS origine_b,
@@ -978,6 +978,8 @@ def doppioni_esistenti() -> pd.DataFrame:
         LEFT JOIN pat_metodi ma ON ma.id = a.metodo_id
         LEFT JOIN pat_metodi mb ON mb.id = b.metodo_id
         WHERE NOT (a.origine = 'import' AND b.origine = 'import')
+          -- entrambi ritrovati negli estratti delle banche (ognuno con il suo addebito): sono due spese vere
+          AND NOT (a.banca IS NOT NULL AND b.banca IS NOT NULL)
           AND NOT (a.origine = b.origine AND a.origine != 'manuale'
                    AND substr(a.creato, 1, 16) = substr(b.creato, 1, 16))
         ORDER BY a.data DESC""")
@@ -2524,8 +2526,8 @@ def _segna_estratti_aggiornati(metodi: set, al: date) -> None:
     import json
     dati = _estratti_aggiornati()
     cambiato = False
-    for m in metodi:
-        if m and (dati.get(m) or "") < al.isoformat():
+    for m in metodi:   # vale la data scelta ora, anche se è prima di quella salvata in precedenza
+        if m and dati.get(m) != al.isoformat():
             dati[m], cambiato = al.isoformat(), True
     if cambiato:
         db.esegui("INSERT OR REPLACE INTO app_meta (chiave, valore) VALUES ('estratti_aggiornati', ?)",
@@ -2833,11 +2835,14 @@ def sezione_controllo(df: pd.DataFrame) -> None:
     ini, fin = ris["periodo"]
     fonti = sorted({m.fonte for m in banca})
     c1, c2 = st.columns([3, 1])
-    aggiornati = c2.date_input("Estratti aggiornati fino al", value=date.today(), max_value=date.today(),
-                               format="DD/MM/YYYY", key=f"pc_al_{v}",
-                               help="Il giorno in cui hai scaricato gli estratti: vale anche se negli ultimi giorni "
-                                    "non ci sono stati movimenti. Serve alla lista 📋 per sapere fin quando i dati "
-                                    "sono aggiornati.")
+    # di solito gli estratti si scaricano il giorno dopo: di partenza propongo ieri (o l'ultimo movimento)
+    proposta = min(date.today(), max(fin, date.today() - timedelta(days=1)))
+    aggiornati = c2.date_input("Estratti aggiornati fino al", value=proposta, max_value=date.today(),
+                               min_value=fin, format="DD/MM/YYYY", key=f"pc_al_{v}",
+                               help="Il giorno fino al quale gli estratti sono completi (di solito ieri): vale anche "
+                                    "se negli ultimi giorni non ci sono stati movimenti. Serve alla lista 📋 per sapere "
+                                    "fin quando i dati sono aggiornati. Puoi sceglierne uno qualsiasi dall'ultimo "
+                                    "movimento a oggi.")
     c1.markdown(f"**{', '.join(fonti)}** · aggiornati al **{aggiornati:%d/%m/%Y}**  \n"
                 f"movimenti dal {ini:%d/%m/%Y} al {fin:%d/%m/%Y}")
     _segna_estratti_aggiornati({m.metodo for m in banca}, max(aggiornati, fin))
