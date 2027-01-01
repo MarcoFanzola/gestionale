@@ -438,12 +438,14 @@ def sezione_carica():
         c1, c2 = st.columns([1, 1])
         if c1.button("🤖 Leggi i documenti", type="primary", disabled=not (files and cfg), key="ass_leggi"):
             documenti = [(f.name, f.getvalue()) for f in files]
-            try:
-                with st.spinner("Leggo i documenti… (può richiedere fino a un paio di minuti)"):
-                    dati = lettore.leggi_polizza(documenti)
-            except lettore.ErroreLettura as e:
-                st.error(f"Lettura non riuscita: {e}")
-                return
+            with st.status("Leggo i documenti… (di solito 1-2 minuti, al massimo circa 3)", expanded=True) as box:
+                try:
+                    dati = lettore.leggi_polizza(documenti, avanzamento=box.write)
+                except lettore.ErroreLettura as e:
+                    box.update(label="Lettura non riuscita", state="error")
+                    st.error(f"Lettura non riuscita: {e}")
+                    return
+                box.update(label="Documenti letti", state="complete")
             st.session_state["ass_bozza"] = dati
             st.session_state["ass_docs"] = documenti
             st.rerun()
