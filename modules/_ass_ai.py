@@ -150,23 +150,25 @@ def _con_riprova(*args):
             _pausa(6 * (tentativo + 1))
 
 
-def _claude(cfg: dict, documenti: list[tuple[str, bytes]]) -> str:
+def _claude(cfg: dict, documenti: list[tuple[str, bytes]], istruzioni: str = ISTRUZIONI,
+            richiesta: str = "Estrai i dati di questa copertura nel formato richiesto.") -> str:
     contenuto = [{"type": "document", "title": nome,
                   "source": {"type": "base64", "media_type": "application/pdf",
                              "data": base64.b64encode(dati).decode()}} for nome, dati in documenti]
-    contenuto.append({"type": "text", "text": "Estrai i dati di questa copertura nel formato richiesto."})
+    contenuto.append({"type": "text", "text": richiesta})
     ris = _con_riprova("https://api.anthropic.com/v1/messages",
                 {"model": cfg.get("modello") or ai.FORNITORI["anthropic"]["modello"], "max_tokens": 8000,
-                 "system": ISTRUZIONI, "messages": [{"role": "user", "content": contenuto}]},
+                 "system": istruzioni, "messages": [{"role": "user", "content": contenuto}]},
                 {"x-api-key": cfg["chiave"], "anthropic-version": "2023-06-01"})
     return "".join(b.get("text", "") for b in ris.get("content", []) if b.get("type") == "text")
 
 
-def _gemini(cfg: dict, documenti: list[tuple[str, bytes]]) -> str:
+def _gemini(cfg: dict, documenti: list[tuple[str, bytes]], istruzioni: str = ISTRUZIONI,
+            richiesta: str = "Estrai i dati di questa copertura nel formato richiesto.") -> str:
     parti = [{"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(d).decode()}}
              for _, d in documenti]
-    parti.append({"text": "Estrai i dati di questa copertura nel formato richiesto."})
-    corpo = {"system_instruction": {"parts": [{"text": ISTRUZIONI}]},
+    parti.append({"text": richiesta})
+    corpo = {"system_instruction": {"parts": [{"text": istruzioni}]},
              "contents": [{"role": "user", "parts": parti}],
              "generationConfig": {"temperature": 0.1, "maxOutputTokens": 16384,
                                   "responseMimeType": "application/json"}}
@@ -244,8 +246,9 @@ def normalizza(d: dict) -> dict:
     return out
 
 
-def leggi_polizza(documenti: list[tuple[str, bytes]], avanzamento=None) -> dict:
-    """documenti: [(nome_file, contenuto_pdf)]. Ritorna i dati normalizzati."""
+def leggi_documenti(documenti: list[tuple[str, bytes]], istruzioni: str, richiesta: str,
+                    avanzamento=None) -> dict:
+    """Invia i PDF al servizio AI configurato con le istruzioni date e ritorna il JSON della risposta."""
     cfg = configurato()
     if not cfg:
         raise ErroreLettura("Assistente AI non configurato.")
@@ -253,7 +256,14 @@ def leggi_polizza(documenti: list[tuple[str, bytes]], avanzamento=None) -> dict:
         raise ErroreLettura(f"I file superano {MAX_MB} MB in totale: carica solo le parti essenziali.")
     _stato.update(fine=time.monotonic() + TEMPO_MAX, avanzamento=avanzamento)
     try:
-        testo = _claude(cfg, documenti) if cfg.get("fornitore") == "anthropic" else _gemini(cfg, documenti)
+        funzione = _claude if cfg.get("fornitore") == "anthropic" else _gemini
+        testo = funzione(cfg, documenti, istruzioni, richiesta)
     finally:
         _stato.update(fine=0.0, avanzamento=None)
-    return normalizza(_json(testo))
+    return _json(testo)
+
+
+def leggi_polizza(documenti: list[tuple[str, bytes]], avanzamento=None) -> dict:
+    """documenti: [(nome_file, contenuto_pdf)]. Ritorna i dati normalizzati."""
+    return normalizza(leggi_documenti(documenti, ISTRUZIONI,
+                                      "Estrai i dati di questa copertura nel formato richiesto.", avanzamento))

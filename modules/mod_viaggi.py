@@ -78,6 +78,8 @@ CREATE INDEX IF NOT EXISTS idx_vg_spese_mov ON vg_spese(movimento_id);
 """
 
 TIPI = ["Viaggio", "Evento"]
+NAN = float("nan")
+GENERI = ["🏖️ Mare", "🏔️ Montagna", "🏛️ Città", "🌿 Natura e tour", "🍷 Enogastronomia", "🎉 Evento", "📦 Altro"]
 TIPI_DOC = ["Volo", "Hotel", "Treno / traghetto", "Auto", "Attività e biglietti", "Assicurazione", "Altro"]
 CATEGORIE = ["✈️ Voli e trasporti", "🏨 Alloggio", "🍽️ Ristoranti e bar", "🚕 Spostamenti locali",
              "🎟️ Visite e attività", "🛍️ Shopping", "💶 Contanti", "📦 Altro"]
@@ -102,6 +104,9 @@ GIORNI_LUNGHI = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "s
 
 def init_db(conn):
     conn.executescript(SCHEMA)
+    colonne = {r[1] for r in conn.execute("PRAGMA table_info(vg_viaggi)")}
+    if "genere" not in colonne:
+        conn.execute("ALTER TABLE vg_viaggi ADD COLUMN genere TEXT")
 
 
 # --------------------------------------------------------------------------
@@ -147,7 +152,7 @@ def viaggio(vid: int) -> dict | None:
 
 
 def salva_viaggio(dati: dict, vid: int | None = None) -> int:
-    campi = ["nome", "destinazione", "inizio", "fine", "tipo", "persone", "valuta", "note"]
+    campi = ["nome", "destinazione", "inizio", "fine", "tipo", "persone", "valuta", "note", "genere"]
     valori = [dati.get(c) for c in campi]
     if vid:
         db.esegui(f"UPDATE vg_viaggi SET {', '.join(c + ' = ?' for c in campi)} WHERE id = ?", (*valori, vid))
@@ -180,6 +185,28 @@ def categoria_di(descrizione: str, categoria_spese: str | None = None) -> str:
     if categoria_spese == "Ristoranti e bar":
         return "🍽️ Ristoranti e bar"
     return "📦 Altro"
+
+
+VALUTE = ["USD", "GBP", "CHF", "TRY", "HUF", "CZK", "PLN", "DKK", "SEK", "NOK", "RON", "JPY", "AUD", "CAD",
+          "NZD", "THB", "MXN", "BRL", "ZAR", "CNY", "HKD", "SGD", "INR"]   # valute con cambio ufficiale BCE
+
+
+def tasso(valuta: str, giorno: date) -> float | None:
+    """Stesso cambio della sezione Spese e Gestione Patrimoniale: BCE del giorno (unità di valuta per 1 €)."""
+    if not valuta or valuta == "EUR":
+        return 1.0
+    try:
+        from . import _pat_patrimonio as patrimonio
+        return patrimonio.tasso_del_giorno(valuta, giorno)
+    except Exception:
+        return None
+
+
+def in_euro(importo_valuta: float, valuta: str, giorno: date) -> tuple[float | None, float | None]:
+    if not valuta or valuta == "EUR":
+        return round(float(importo_valuta or 0), 2), None
+    c = tasso(valuta, giorno)
+    return (round(float(importo_valuta or 0) / c, 2), c) if c else (None, None)
 
 
 def _tab_esiste(nome: str) -> bool:
@@ -318,8 +345,10 @@ def _modulo_viaggio(v: dict | None, chiave: str) -> dict | None:
     inizio = c3.date_input("Dal *", v.get("inizio_d") or None, format="DD/MM/YYYY", key=f"{chiave}_ini")
     fine = c4.date_input("Al *", v.get("fine_d") or inizio, format="DD/MM/YYYY", key=f"{chiave}_fin",
                          min_value=inizio)
-    c1, c2, c3, c4 = st.columns([1.2, 1, 1.2, 3.6])
+    c1, c0, c2, c3, c4 = st.columns([1.1, 1.6, 0.9, 1.1, 2.6])
     tipo = c1.selectbox("Tipo", TIPI, index=TIPI.index(v.get("tipo") or "Viaggio"), key=f"{chiave}_tipo")
+    genere = c0.selectbox("Genere", GENERI, index=GENERI.index(v["genere"]) if v.get("genere") in GENERI else None,
+                          key=f"{chiave}_gen", placeholder="Scegli…", help="Serve per i confronti tra anni.")
     persone = c2.number_input("Persone", min_value=1, max_value=20, value=int(v.get("persone") or 1),
                               key=f"{chiave}_pers", help="Serve per calcolare la spesa a persona.")
     valuta = c3.text_input("Valuta locale", v.get("valuta") or "", key=f"{chiave}_val", max_chars=3,
@@ -328,7 +357,7 @@ def _modulo_viaggio(v: dict | None, chiave: str) -> dict | None:
     if st.button("💾 Salva", type="primary", key=f"{chiave}_salva", disabled=not (nome.strip() and inizio and fine)):
         return dict(nome=nome.strip(), destinazione=dest.strip() or None, inizio=inizio.isoformat(),
                     fine=max(fine, inizio).isoformat(), tipo=tipo, persone=int(persone),
-                    valuta=valuta.strip().upper() or None, note=note.strip() or None)
+                    valuta=valuta.strip().upper() or None, note=note.strip() or None, genere=genere)
     return None
 
 
@@ -427,7 +456,7 @@ def _importa_planner():
     if st.button(f"📥 Importa {len(scelti)} voci", type="primary", disabled=scelti.empty, key=f"vg_imp_ok_{v}"):
         for _, r in scelti.iterrows():
             salva_viaggio(dict(nome=r["Nome"], inizio=r["Dal"].isoformat(), fine=r["Al"].isoformat(),
-                               tipo=r["Tipo"], persone=1))
+                               tipo=r["Tipo"], persone=1, genere="🎉 Evento" if r["Tipo"] == "Evento" else None))
         st.session_state["vg_impv"] = v + 1
         st.session_state["vg_flash"] = f"Importate {len(scelti)} voci nel planner."
         st.rerun()
@@ -452,7 +481,7 @@ def sezione_scheda():
     st.caption(" · ".join(x for x in (v.get("destinazione") or "", f"{notti} nott{'e' if notti == 1 else 'i'}"
                                        if notti else "in giornata", f"{v['persone']} persone" if v["persone"] > 1
                                        else "", f"valuta {v['valuta']}" if v.get("valuta") else "") if x))
-    t_sp, t_ho, t_do, t_co, t_da = st.tabs(["💶 Spese", "🏨 Hotel", "📎 Documenti", "🛡️ Coperture", "📝 Dati"])
+    t_sp, t_ho, t_do, t_co, t_da = st.tabs(["💶 Spese", "🏨 Hotel", "📎 Documenti", "🛡️ Coperture e carte", "📝 Dati"])
     with t_sp:
         _tab_spese(v)
     with t_ho:
@@ -526,11 +555,23 @@ def _tab_spese(v: dict):
                                             f"🗑️ Togli {len(da_togliere)} dal report" if da_togliere else "") if x)
         if c1.button(etichetta or "💾 Salva", disabled=not (cambiate or da_togliere),
                      key=f"vg_spsalva_{vid}_{ver}"):
+            prima = vista.set_index("id")
+            manuali = set(df.loc[df["movimento_id"].isna(), "id"])
+            ricalcolate = 0
             with db.connessione() as conn:
                 for _, r in ed.iterrows():
                     if r["🗑️"]:
                         conn.execute("DELETE FROM vg_spese WHERE id = ?", (int(r["id"]),))
                         continue
+                    p = prima.loc[r["id"]]
+                    val = _testo(r["valuta"]).upper()
+                    if (r["id"] in manuali and val not in ("", "EUR") and pd.notna(r["importo_valuta"])
+                            and (val != _testo(p["valuta"]).upper() or r["importo_valuta"] != p["importo_valuta"]
+                                 or r["data"] != p["data"])):
+                        eur, _c = in_euro(r["importo_valuta"], val, r["data"])   # stesso cambio BCE della sezione Spese
+                        if eur is not None:
+                            r["importo"] = eur
+                            ricalcolate += 1
                     conn.execute("""UPDATE vg_spese SET data=?, descrizione=?, categoria=?, importo=?, valuta=?,
                                     importo_valuta=?, metodo=?, note=? WHERE id=?""",
                                  (str(r["data"])[:10], r["descrizione"], r["categoria"], float(r["importo"] or 0),
@@ -538,8 +579,11 @@ def _tab_spese(v: dict):
                                   None if pd.isna(r["importo_valuta"]) else float(r["importo_valuta"]),
                                   _testo(r["metodo"]) or None, _testo(r["note"]) or None, int(r["id"])))
             st.session_state[f"vg_spv_{vid}"] = ver + 1
+            if ricalcolate:
+                st.session_state["vg_flash"] = f"Importo in euro ricalcolato al cambio BCE per {ricalcolate} spese."
             st.rerun()
-        c2.caption("Togliere una spesa dal report non la cancella dalla sezione Spese.")
+        c2.caption("Togliere una spesa dal report non la cancella dalla sezione Spese. Se cambi l'importo in "
+                   "valuta di una spesa ✍️, l'importo in euro si ricalcola al cambio BCE del giorno.")
         righe = [dict(r) for _, r in df.iterrows()]
         riep = [(k, float(x)) for k, x in per_cat.items()]
         st.download_button("⬇️ Esporta il report in Excel",
@@ -654,16 +698,22 @@ def _a_mano(v: dict):
                          key=k + "_d")
     desc = c2.text_input("Descrizione", key=k + "_desc", placeholder="es. Taverna sul porto")
     cat = c3.selectbox("Categoria", CATEGORIE, index=CATEGORIE.index(categoria_di(desc)), key=k + "_cat")
-    c1, c2, c3, c4 = st.columns([1.2, 1, 1.2, 2.3])
-    imp = c1.number_input("Importo €", min_value=0.0, step=1.0, format="%.2f", key=k + "_imp")
-    val = c2.text_input("Valuta", v.get("valuta") or "", max_chars=3, key=k + "_val")
-    imp_v = c3.number_input("Importo in valuta", min_value=0.0, step=10.0, format="%.2f", key=k + "_impv",
-                            disabled=not val.strip() or val.strip().upper() == "EUR")
+    valute = list(dict.fromkeys(["EUR", *([v["valuta"]] if v.get("valuta") else []), *VALUTE]))
+    c1, c2, c3, c4 = st.columns([1, 1.4, 1.8, 2.3])
+    val = c1.selectbox("Valuta", valute, index=valute.index(v["valuta"]) if v.get("valuta") in valute else 0,
+                       key=k + "_val", help="Per una spesa in un'altra valuta l'importo in euro è calcolato al "
+                                            "cambio BCE del giorno, lo stesso usato nella sezione Spese.")
+    imp_v = c2.number_input(f"Importo {val}", min_value=0.0, step=1.0, format="%.2f", key=k + "_impv")
+    imp, cambio = in_euro(imp_v, val, data)
+    if val != "EUR":
+        c3.markdown(f"<div style='padding-top:1.9rem'>= <b>{_euro(imp)}</b></div>" if cambio else
+                    "<div style='padding-top:1.9rem'>⚠️ cambio non disponibile</div>", unsafe_allow_html=True)
+        if cambio:
+            c3.caption(f"1 € = {cambio:,.4f} {val} (BCE)".replace(",", "X").replace(".", ",").replace("X", "."))
     metodo = c4.text_input("Pagamento", "Contanti", key=k + "_met")
-    if st.button("➕ Aggiungi", type="primary", key=k + "_ok", disabled=not (desc.strip() and imp > 0)):
-        vu = val.strip().upper()
+    if st.button("➕ Aggiungi", type="primary", key=k + "_ok", disabled=not (desc.strip() and imp and imp > 0)):
         aggiungi_spese(vid, [dict(data=data, descrizione=desc.strip(), categoria=cat, importo=imp,
-                                  valuta=vu if vu and vu != "EUR" and imp_v else None, importo_valuta=imp_v or None,
+                                  valuta=val if val != "EUR" else None, importo_valuta=imp_v if val != "EUR" else None,
                                   metodo=metodo.strip())])
         st.session_state[f"vg_manv_{vid}"] = st.session_state.get(f"vg_manv_{vid}", 0) + 1
         st.session_state[f"vg_spv_{vid}"] = st.session_state.get(f"vg_spv_{vid}", 0) + 1
@@ -820,6 +870,7 @@ def _tab_documenti(v: dict):
 
 # ---- Coperture -------------------------------------------------------------
 def _tab_coperture(v: dict):
+    _vantaggi_carte(v)
     if not (_tab_esiste("ass_coperture") and _tab_esiste("ass_polizze")):
         st.info("Carica le tue polizze nella sezione **Assicurazioni, Scadenze e Carte**: qui vedrai quelle "
                 "che ti coprono in viaggio.")
@@ -848,8 +899,166 @@ def _tab_coperture(v: dict):
                            if r["note"] else ""), unsafe_allow_html=True)
 
 
+def _vantaggi_carte(v: dict):
+    """Vantaggi di viaggio delle carte (lounge, fast track, hotel, noleggio, crediti) dalla sezione Carte."""
+    if not _tab_esiste("ass_vantaggi"):
+        return
+    from . import _ass_carte as carte
+    df = carte.vantaggi(tipi=carte.VIAGGIO)
+    if df.empty:
+        st.caption("💳 Nessun vantaggio di viaggio registrato per le tue carte (sezione Assicurazioni → 💳 Carte).")
+        return
+    st.markdown("#### 💳 Vantaggi delle carte")
+    residui = {c["id"]: c for c in carte.crediti(min(max(date.today(), v["inizio_d"]), v["fine_d"]))}
+    for tipo in [t for t in carte.TIPI if t in carte.VIAGGIO]:
+        g = df[df["tipo"] == tipo]
+        if g.empty:
+            continue
+        st.markdown(f"**{carte.ICONE[tipo]} {tipo}**")
+        for _, r in g.iterrows():
+            scad = _d(r["valido_fino"])
+            scaduto = scad and scad < v["inizio_d"]
+            extra = ""
+            if r["id"] in residui:
+                c = residui[r["id"]]
+                extra = f" · restano **{_euro(c['resta'])}** entro il {_it(c['al'])}"
+            st.markdown(("~~" if scaduto else "") + f"{html.escape(r['titolo'])}" + ("~~" if scaduto else "")
+                        + f" — {r['carta']}" + (" (carta in arrivo)" if r["stato_carta"] == "Richiesta" else "")
+                        + (f" · {html.escape(r['valore'])}" if isinstance(r["valore"], str) and r["valore"] else "")
+                        + extra + (" · ⚠️ scaduto prima del viaggio" if scaduto else "")
+                        + (f"  \n<span style='color:#666;font-size:.85em'>{html.escape(r['condizioni'])}</span>"
+                           if isinstance(r["condizioni"], str) and r["condizioni"] else ""), unsafe_allow_html=True)
+    st.divider()
+
+
 # --------------------------------------------------------------------------
-SEZIONI = ["🗓️ Planner", "🧳 Scheda viaggio"]
+# Interfaccia: confronto tra anni
+# --------------------------------------------------------------------------
+def _giorni_per_anno(r: dict) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for a in range(r["inizio_d"].year, r["fine_d"].year + 1):
+        ini, fin = max(r["inizio_d"], date(a, 1, 1)), min(r["fine_d"], date(a, 12, 31))
+        out[a] = (fin - ini).days + 1
+    return out
+
+
+def _spese_sezione_viaggi() -> dict[int, float]:
+    """Totale annuo della categoria «Viaggi e vacanze» nella sezione Spese (per confronto)."""
+    if not _tab_esiste("pat_movimenti"):
+        return {}
+    righe = db.leggi("""SELECT substr(m.data, 1, 4) AS anno, SUM(m.importo) AS tot FROM pat_movimenti m
+                        JOIN pat_categorie c ON c.id = m.categoria_id
+                        WHERE c.nome = 'Viaggi e vacanze' GROUP BY 1""")
+    return {int(r["anno"]): float(r["tot"] or 0) for r in righe}
+
+
+def sezione_confronto():
+    tutti = [r for r in viaggi() if r["tipo"] == "Viaggio"]
+    if not tutti:
+        st.info("Nessun viaggio ancora: importa il planner o aggiungi i viaggi dal **🗓️ Planner**.")
+        return
+    spese = db.leggi_df("SELECT viaggio_id, categoria, importo FROM vg_spese")
+    per_viaggio = spese.groupby("viaggio_id")["importo"].sum().to_dict() if not spese.empty else {}
+    anni_tutti = sorted({a for r in tutti for a in _giorni_per_anno(r)})
+    anni = st.multiselect("Anni da confrontare", anni_tutti, default=anni_tutti[-4:], key="vg_conf_anni")
+    if not anni:
+        return
+    sezione = _spese_sezione_viaggi()
+
+    righe, viaggi_tab = [], []
+    for a in sorted(anni):
+        dell_anno = [r for r in tutti if r["inizio_d"].year == a]
+        con_report = [r for r in dell_anno if r["id"] in per_viaggio]
+        giorni = sum(_giorni_per_anno(r).get(a, 0) for r in tutti)
+        tot = sum(per_viaggio.get(r["id"], 0) for r in dell_anno)
+        giorni_report = sum((r["fine_d"] - r["inizio_d"]).days + 1 for r in con_report)
+        righe.append({"Anno": str(a), "Viaggi": len(dell_anno), "Giorni in viaggio": giorni,
+                      "Con report spese": f"{len(con_report)} su {len(dell_anno)}",
+                      "Spese nei report": tot or NAN,
+                      "Media per viaggio": tot / len(con_report) if con_report else NAN,
+                      "Media al giorno": tot / giorni_report if giorni_report else NAN,
+                      "«Viaggi e vacanze» nella sezione Spese": sezione.get(a, NAN)})
+        for r in dell_anno:
+            gg = (r["fine_d"] - r["inizio_d"]).days + 1
+            t = per_viaggio.get(r["id"])
+            viaggi_tab.append({"Viaggio": r["nome"], "Anno": str(a), "Genere": r.get("genere") or "—",
+                               "Dal": r["inizio_d"], "Giorni": gg, "Spese": t if t else NAN,
+                               "Al giorno": t / gg if t else NAN,
+                               "A persona": t / (r["persone"] or 1) if t else NAN, "id": r["id"]})
+    tab = pd.DataFrame(righe)
+    st.dataframe(tab, hide_index=True, width="stretch",
+                 column_config={c: st.column_config.NumberColumn(format="€ %.0f") for c in
+                                ("Spese nei report", "Media per viaggio", "Media al giorno",
+                                 "«Viaggi e vacanze» nella sezione Spese")})
+    st.caption("Le spese contano solo i viaggi con il report compilato. L'ultima colonna è il totale della "
+               "categoria «Viaggi e vacanze» nella sezione Spese, utile come riferimento per gli anni senza report.")
+
+    vt = pd.DataFrame(viaggi_tab)
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Giorni in viaggio per genere**")
+        gg = pd.DataFrame([{"Anno": str(a), "Genere": r.get("genere") or "Da classificare", "Giorni": n}
+                           for r in tutti for a, n in _giorni_per_anno(r).items() if a in anni])
+        st.altair_chart(alt.Chart(gg).mark_bar().encode(
+            x=alt.X("Anno:N", title=None), y=alt.Y("sum(Giorni):Q", title="Giorni"),
+            color=alt.Color("Genere:N", legend=alt.Legend(orient="bottom", columns=3, title=None)),
+            tooltip=["Anno", "Genere", alt.Tooltip("sum(Giorni):Q", title="Giorni")]).properties(height=300),
+            width="stretch")
+    with c2:
+        st.markdown("**Spese per categoria**")
+        if spese.empty:
+            st.caption("Nessun report spese ancora.")
+        else:
+            anno_di = {r["id"]: str(r["inizio_d"].year) for r in tutti}
+            sp = spese.assign(Anno=spese["viaggio_id"].map(anno_di)).dropna(subset=["Anno"])
+            sp = sp[sp["Anno"].isin([str(a) for a in anni])]
+            sp["categoria"] = sp["categoria"].fillna("📦 Altro")
+            st.altair_chart(alt.Chart(sp).mark_bar().encode(
+                x=alt.X("Anno:N", title=None), y=alt.Y("sum(importo):Q", title="€", axis=alt.Axis(format=",.0f")),
+                color=alt.Color("categoria:N", legend=alt.Legend(orient="bottom", columns=2, title=None)),
+                tooltip=["Anno", alt.Tooltip("categoria:N", title="Categoria"),
+                         alt.Tooltip("sum(importo):Q", title="€", format=",.0f")]).properties(height=300),
+                width="stretch")
+
+    con_spese = vt[vt["Spese"].notna()] if not vt.empty else vt
+    if not con_spese.empty:
+        st.markdown("**Costo medio al giorno per genere**")
+        g = con_spese.assign(tot=con_spese["Spese"]).groupby("Genere").agg(tot=("tot", "sum"),
+                                                                             giorni=("Giorni", "sum"))
+        g = (g["tot"] / g["giorni"]).rename("al giorno").reset_index()
+        st.altair_chart(alt.Chart(g).mark_bar(color="#7B1E3A", cornerRadiusEnd=3).encode(
+            x=alt.X("al giorno:Q", title="€ al giorno", axis=alt.Axis(format=",.0f")),
+            y=alt.Y("Genere:N", sort="-x", title=None),
+            tooltip=["Genere", alt.Tooltip("al giorno:Q", format=",.0f", title="€ al giorno")]).properties(
+            height=34 * len(g) + 10), width="stretch")
+        st.markdown("**Classifica dei viaggi per spesa**")
+        st.dataframe(con_spese.sort_values("Spese", ascending=False).drop(columns="id"), hide_index=True,
+                     width="stretch",
+                     column_config={"Dal": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                    **{c: st.column_config.NumberColumn(format="€ %.0f")
+                                       for c in ("Spese", "Al giorno", "A persona")}})
+
+    with st.expander(f"🏷️ Classifica i viaggi per genere ({int((vt['Genere'] == '—').sum())} da fare)"
+                     if not vt.empty else "🏷️ Classifica i viaggi per genere"):
+        if vt.empty:
+            return
+        ed = st.data_editor(vt[["id", "Viaggio", "Anno", "Dal", "Genere"]].replace({"Genere": {"—": None}}),
+                            hide_index=True, width="stretch", disabled=["id", "Viaggio", "Anno", "Dal"],
+                            column_order=["Viaggio", "Anno", "Dal", "Genere"],
+                            key=f"vg_conf_gen_{st.session_state.get('vg_genv', 0)}",
+                            column_config={"Dal": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                                           "Genere": st.column_config.SelectboxColumn(options=GENERI)})
+        if st.button("💾 Salva i generi", type="primary", key="vg_conf_gen_ok"):
+            for _, r in ed.iterrows():
+                db.esegui("UPDATE vg_viaggi SET genere = ? WHERE id = ?",
+                          (r["Genere"] if isinstance(r["Genere"], str) else None, int(r["id"])))
+            st.session_state["vg_genv"] = st.session_state.get("vg_genv", 0) + 1
+            st.session_state["vg_flash"] = "Generi salvati."
+            st.rerun()
+
+
+# --------------------------------------------------------------------------
+SEZIONI = ["🗓️ Planner", "🧳 Scheda viaggio", "📊 Confronto anni"]
 
 
 def render():
@@ -865,4 +1074,5 @@ def render():
         st.session_state.pop("vg_sezione")
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="vg_sezione", label_visibility="collapsed")
     st.divider()
-    (sezione_planner if sezione == "🗓️ Planner" else sezione_scheda)()
+    {"🗓️ Planner": sezione_planner, "🧳 Scheda viaggio": sezione_scheda,
+     "📊 Confronto anni": sezione_confronto}[sezione]()

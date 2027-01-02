@@ -19,6 +19,7 @@ import streamlit as st
 import database as db
 
 from . import _ass_ai as lettore
+from . import _ass_carte as carte
 
 MODULE_INFO = {
     "titolo": "Assicurazioni, Scadenze e Carte",
@@ -70,13 +71,14 @@ CREATE TABLE IF NOT EXISTS ass_documenti (
 TIPI = ["Personale", "Aziendale", "Carta di credito"]
 FRAZ = ["", "Annuale", "Semestrale", "Trimestrale", "Mensile", "Unico"]
 STATI = ["Attiva", "Disdetta inviata", "Chiusa"]
-SEZIONI = ["📅 Scadenziario", "🧩 Coperture", "📄 Polizze", "➕ Carica polizza"]
+SEZIONI = ["📅 Scadenziario", "🧩 Coperture", "📄 Polizze", "💳 Carte", "➕ Carica polizza"]
 CARTELLA = db.ARCHIVIO_DIR / "polizze"
 AVVISO_GIORNI = 60          # da quanti giorni prima del termine di disdetta mostrare l'avviso
 
 
 def init_db(conn):
     conn.executescript(SCHEMA)
+    carte.init_db(conn)
 
 
 # --------------------------------------------------------------------------
@@ -576,5 +578,5 @@ def render():
         st.session_state.pop("ass_sezione")
     sezione = st.radio("Sezione", SEZIONI, horizontal=True, key="ass_sezione", label_visibility="collapsed")
     st.divider()
-    {"📅 Scadenziario": sezione_scadenziario, "🧩 Coperture": sezione_coperture, "📄 Polizze": sezione_polizze,
+    {"📅 Scadenziario": sezione_scadenziario, "🧩 Coperture": sezione_coperture, "📄 Polizze": sezione_polizze, "💳 Carte": carte.sezione,
      "➕ Carica polizza": sezione_carica}[sezione]()
