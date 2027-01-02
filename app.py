@@ -185,8 +185,15 @@ st.html("""<script>
 
 # Impaginazione più compatta ed elegante: meno spazio in alto, titoli più sobri
 st.html("""<style>
-  header[data-testid="stHeader"] { height: 2.25rem; background: transparent; }
-  .stMainBlockContainer, .block-container { padding-top: 1.6rem !important; padding-bottom: 2rem !important; }
+  /* barra in alto fissa: logo + titolo (in Home) o tasto Home (nelle sezioni); il contenuto scorre sotto */
+  header[data-testid="stHeader"] { height: 3.75rem; background: #ffffff; box-shadow: 0 1px 0 rgba(27,36,64,.08); }
+  .stMainBlockContainer, .block-container { padding-top: 4.6rem !important; padding-bottom: 2rem !important; }
+  .barra-fissa, .st-key-torna_home { position: fixed !important; top: 0; left: 4.2rem; height: 3.75rem;
+       z-index: 999995; display: flex; align-items: center; width: auto !important; }
+  .barra-fissa { font-size: 1.45rem; font-weight: 650; color: #1b2440; letter-spacing: -0.01em;
+       white-space: nowrap; pointer-events: none; }
+  .st-key-torna_home button { min-height: 0; height: 2.35rem; padding: 0 .85rem; }
+  @media (max-width: 640px) { .barra-fissa { font-size: 1.2rem; } }
   h1 { font-size: 1.85rem !important; font-weight: 600 !important; letter-spacing: -0.01em;
        padding: 0 0 .35rem 0 !important; margin: 0 !important; line-height: 1.2 !important; }
   h1 + div, h1 ~ div { margin-top: 0; }
@@ -319,8 +326,7 @@ def pagina_iniziale() -> None:
         .home-titolo { font-size: 1.4rem; }
       }
     </style>""")
-    st.html('<div class="home-titolo">Gestionale personale</div>'
-            '<div class="home-sotto">Scegli la sezione</div>')
+    st.html('<div class="barra-fissa">Gestionale personale</div>')
     with st.container(horizontal=True, gap="medium", key="tiles"):
         for pid in opzioni[1:]:
             if pid == PAGINA_INBOX:

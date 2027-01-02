@@ -23,7 +23,7 @@ from . import _vg_excel as xl
 
 MODULE_INFO = {
     "titolo": "Viaggi",
-    "icona": "🧳",
+    "icona": "✈️",
     "ordine": 60,                      # dopo l'Inbox da mobile, prima della Cantina Vini
     "categorie_documenti": ["Viaggi"],
 }
