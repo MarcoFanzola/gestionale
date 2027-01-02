@@ -19,11 +19,11 @@ MESI = ["GENNAIO", "FEBBRAIO", "MARZO", "APRILE", "MAGGIO", "GIUGNO", "LUGLIO", 
         "OTTOBRE", "NOVEMBRE", "DICEMBRE"]
 GIORNI = ["Lu", "Ma", "Me", "Gi", "Ve", "Sa", "Do"]
 SABATO, DOMENICA = "FFF8D5", "8BC57E"            # colori del tuo planner
-COLORI = ["BDD7EE", "F8CBAD", "C6E0B4", "FFE699", "D9C3E9", "B4E5E0", "F4B6C2", "E2EFDA", "FCE4D6", "DDEBF7"]
+VIAGGIO = "B3CEFB"                               # azzurro dei viaggi ed eventi nel tuo planner
 
 
-def colore(i: int) -> str:
-    return COLORI[i % len(COLORI)]
+def colore(i: int = 0) -> str:
+    return VIAGGIO
 
 
 # --------------------------------------------------------------------------

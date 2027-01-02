@@ -273,7 +273,7 @@ def spese_viaggio(vid: int) -> pd.DataFrame:
 # Planner
 # --------------------------------------------------------------------------
 def _colore(v: dict) -> str:
-    return "#" + (xl.colore(v["id"]) if v.get("tipo") != "Evento" else "E2E2E2")
+    return "#" + xl.VIAGGIO                      # stesso colore per viaggi ed eventi, come nel tuo planner
 
 
 def planner_html(anno: int, elenco: list[dict]) -> str:
@@ -285,6 +285,7 @@ def planner_html(anno: int, elenco: list[dict]) -> str:
             per_giorno.setdefault(d, v)
             d += timedelta(days=1)
     testa = "".join(f"<th colspan='2'>{m.capitalize()}</th>" for m in xl.MESI)
+    colonne = "<colgroup>" + "<col class='pl-cg'><col>" * 12 + "</colgroup>"
     righe = ""
     saltare: set[tuple[int, int]] = set()          # celle coperte da un rowspan
     for g in range(1, 32):
@@ -308,25 +309,43 @@ def planner_html(anno: int, elenco: list[dict]) -> str:
             for k in range(1, n):
                 saltare.add((g + k, m))
             titolo = html.escape(f"{v['nome']} · {_it(v['inizio_d'])} – {_it(v['fine_d'])}")
-            riga += (f"<td class='pl-e pl-v' rowspan='{n}' style='background:{_colore(v)}' title='{titolo}'>"
+            riga += (f"<td class='pl-e pl-v' rowspan='{n}' data-vid='{v['id']}' style='background:{_colore(v)}' "
+                     f"title='{titolo} · clicca per aprire'>"
                      f"{html.escape(v['nome'])}</td>")
         righe += f"<tr>{riga}</tr>"
     return f"""<style>
       .pl-wrap {{ overflow-x:auto }}
-      .pl {{ border-collapse:collapse; font-size:.72rem; width:100%; min-width:1200px; font-family:inherit; table-layout:fixed }}
+      .pl {{ border-collapse:collapse; font-size:.72rem; width:100%; min-width:1200px; font-family:"Source Sans Pro",
+             "Source Sans 3", sans-serif; table-layout:fixed }}
       .pl th {{ background:#1b2440; color:#fff; font-weight:600; padding:.3rem; border:1px solid #fff }}
       .pl td {{ border:1px solid #e3e3e3; padding:0 .25rem; height:1.35rem }}
-      .pl-g {{ color:#666; white-space:nowrap; width:2.6rem }}
+      .pl-cg {{ width:2.15rem }}
+      .pl-g {{ color:#666; white-space:nowrap; font-size:.62rem; padding:0 .15rem !important; overflow:hidden }}
       .pl-v {{ text-align:center; vertical-align:middle; font-weight:700; color:#1b2440; text-transform:uppercase;
-               line-height:1.1; font-size:.66rem; overflow-wrap:anywhere; padding:.1rem }}
+               line-height:1.1; font-size:.68rem; overflow-wrap:break-word; hyphens:auto; padding:.1rem }}
       .pl-vuota {{ background:#f4f4f4 }}
+      .pl-v {{ cursor:pointer }}
+      .pl-v:hover {{ filter:brightness(.92); box-shadow: inset 0 0 0 2px #1b2440 }}
       .pl-oggi {{ outline:2px solid #7B1E3A; outline-offset:-2px; font-weight:700; color:#7B1E3A }}
-    </style><div class='pl-wrap'><table class='pl'><tr>{testa}</tr>{righe}</table></div>"""
+    </style><div class='pl-wrap'><table class='pl'>{colonne}<tr>{testa}</tr>{righe}</table></div>"""
 
 
 # --------------------------------------------------------------------------
 # Interfaccia: planner
 # --------------------------------------------------------------------------
+_JS_PLANNER = """
+export default function(component) {
+    const { data, setTriggerValue, parentElement } = component;
+    let box = parentElement.querySelector('.pl-box');
+    if (!box) { box = document.createElement('div'); box.className = 'pl-box'; parentElement.appendChild(box); }
+    box.innerHTML = data;
+    box.querySelectorAll('td[data-vid]').forEach((cella) => {
+        cella.onclick = () => setTriggerValue('aperto', cella.getAttribute('data-vid'));
+    });
+}
+"""
+_planner_cliccabile = st.components.v2.component("vg_planner", js=_JS_PLANNER)
+
 def _apri(vid: int) -> None:
     st.session_state["vg_vai"] = vid            # applicato all'inizio del prossimo giro (prima dei widget)
 
@@ -385,7 +404,11 @@ def sezione_planner():
             _apri(vid)
             st.rerun()
 
-    st.html(planner_html(anno, elenco))
+    clic = _planner_cliccabile(data=planner_html(anno, elenco), key=f"vg_planner_{anno}",
+                               on_aperto_change=lambda: None)
+    if clic and clic.get("aperto"):
+        _apri(int(clic["aperto"]))
+        st.rerun()
 
     viaggi_anno = [r for r in elenco if r["tipo"] == "Viaggio"]
     if elenco:
