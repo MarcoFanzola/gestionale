@@ -111,6 +111,19 @@ def _filtri(esami_df: pd.DataFrame, pr: pd.DataFrame, chiave: str):
     scelti_e = c2.multiselect("Esami", list(etich), format_func=etich.get, placeholder="Tutti gli esami dei gruppi",
                               key=f"{chiave}_e")
     date_tutte = pr["data"].tolist()
+    if len(date_tutte) > 1:
+        def rapido():
+            scelta = st.session_state.get(f"{chiave}_rap")
+            anni = {"Ultimo anno": 1, "Ultimi 2 anni": 2, "Ultimi 3 anni": 3, "Ultimi 5 anni": 5}.get(scelta)
+            inizio = date_tutte[0]
+            if anni:
+                ultima = date.fromisoformat(date_tutte[-1])
+                soglia = ultima.replace(year=ultima.year - anni).isoformat()
+                inizio = next((d for d in date_tutte if d >= soglia), date_tutte[-1])
+            st.session_state[f"{chiave}_p"] = (inizio, date_tutte[-1])
+
+        st.pills("Periodo rapido", ["Ultimo anno", "Ultimi 2 anni", "Ultimi 3 anni", "Ultimi 5 anni", "Tutto"],
+                 key=f"{chiave}_rap", on_change=rapido, label_visibility="collapsed")
     c1, c2, c3 = st.columns([2.4, 1.5, 1.6], vertical_alignment="bottom")
     if len(date_tutte) > 1:
         dal, al = c1.select_slider("Periodo", options=date_tutte, value=(date_tutte[0], date_tutte[-1]),
@@ -123,6 +136,10 @@ def _filtri(esami_df: pd.DataFrame, pr: pd.DataFrame, chiave: str):
     recenti = c3.toggle("Più recenti a sinistra", False, key=f"{chiave}_r")
     sel = disponibili[disponibili["id"].isin(scelti_e)] if scelti_e else disponibili
     date_sel = [d for d in date_tutte if dal <= d <= al]
+    escluse = st.multiselect("Togli singole date", date_sel, key=f"{chiave}_x",
+                             format_func=lambda d: date.fromisoformat(d).strftime("%d/%m/%Y"),
+                             placeholder="Nessuna: tutte le date del periodo")
+    date_sel = [d for d in date_sel if d not in escluse]
     return sel, date_sel, vuote, recenti
 
 
@@ -154,7 +171,8 @@ def sezione_riepilogo():
                        key="sal_pdf3", width="stretch")
     c3.download_button("⬇️ Excel", X.excel_riepilogo(righe_stampa, date_sel),
                        file_name=f"Riepilogo_esami_{date.today():%Y%m%d}.xlsx", key="sal_xls", width="stretch")
-    st.caption("PDF ed Excel contengono gli esami e il periodo scelti nei filtri qui sopra.")
+    st.caption(f"PDF ed Excel contengono quello che vedi: {sum(r['tipo'] == 'esame' for r in righe)} esami e "
+               f"{len(date_sel)} date, dal {_it(date_sel[0])} al {_it(date_sel[-1])}.")
 
 
 # --------------------------------------------------------------------------
@@ -201,39 +219,102 @@ def sezione_andamento():
 # --------------------------------------------------------------------------
 # Nuovo referto
 # --------------------------------------------------------------------------
+def _leggi_referto(lettore, es, nome: str, contenuto: bytes, avanzamento=None) -> dict:
+    return lettore.leggi_documenti([(nome, contenuto)], S.istruzioni_referto(es),
+                                   "Estrai tutti i risultati di questo referto.", avanzamento)
+
+
+def _giorno(dati: dict) -> date | None:
+    try:
+        return date.fromisoformat(str(dati.get("data_prelievo"))[:10])
+    except ValueError:
+        return None
+
+
 def sezione_nuovo():
     from . import _ass_ai as lettore
+    es = S.esami()
+    coda = st.session_state.setdefault("sal_coda", [])
+    if st.session_state.get("sal_bozza") is None and coda:
+        st.session_state["sal_bozza"] = coda.pop(0)
     bozza = st.session_state.get("sal_bozza")
     v = st.session_state.get("sal_v", 0)
-    es = S.esami()
     if bozza is None:
-        modo = st.segmented_control("Come", ["📄 Da un referto PDF", "✍️ A mano", "📥 Dal riepilogo Excel"],
-                                    default="📄 Da un referto PDF", key="sal_modo", label_visibility="collapsed")
-        if modo == "📄 Da un referto PDF":
+        if log := st.session_state.pop("sal_log", None):
+            st.success("**Referti elaborati:**  \n" + "  \n".join(log))
+        modo = st.segmented_control("Come", ["📄 Un referto", "📚 Più referti insieme", "✍️ A mano",
+                                             "📥 Dal riepilogo Excel"],
+                                    default="📄 Un referto", key="sal_modo", label_visibility="collapsed")
+        if modo in ("📄 Un referto", "📚 Più referti insieme"):
             cfg = lettore.configurato()
-            st.caption("Carica il PDF del referto: l'assistente AI legge tutti i valori e li abbina agli esami del tuo "
-                       "riepilogo, convertendo le unità se il laboratorio le ha cambiate (es. emoglobina da g/l a "
-                       "g/dl). Prima di salvare controlli tutto.")
+            st.caption("L'assistente AI legge tutti i valori e li abbina agli esami del tuo riepilogo. Le unità restano "
+                       "quelle del riepilogo: se il laboratorio ne usa un'altra (es. emoglobina in g/l invece di g/dl) "
+                       "il valore viene convertito. Se la data c'è già, ogni valore viene confrontato con quello del "
+                       "riepilogo.")
             if cfg:
                 forn = "Claude" if cfg.get("fornitore") == "anthropic" else "Gemini"
-                st.caption(f"Il referto viene inviato a {forn} solo per la lettura."
+                st.caption(f"I referti vengono inviati a {forn} solo per la lettura."
                            + (" Con il piano gratuito di Gemini, Google può usare i contenuti inviati: per i dati "
                               "sanitari valuta Claude a consumo." if forn == "Gemini" else ""))
-            f = st.file_uploader("Referto (PDF)", type=["pdf"], key=f"sal_pdf_{v}")
-            if st.button("🤖 Leggi il referto", type="primary", disabled=not (f and cfg), key=f"sal_leggi_{v}"):
-                with st.status("Leggo il referto… (di solito 1-2 minuti)", expanded=True) as box:
-                    try:
-                        dati = lettore.leggi_documenti([(f.name, f.getvalue())], S.istruzioni_referto(es),
-                                                       "Estrai tutti i risultati di questo referto.", box.write)
-                    except lettore.ErroreLettura as e:
-                        box.update(label="Lettura non riuscita", state="error")
-                        st.error(f"Lettura non riuscita: {e}")
-                        return
-                    box.update(label="Referto letto", state="complete")
-                st.session_state["sal_bozza"] = {"dati": dati, "pdf": (f.name, f.getvalue())}
-                st.rerun()
-            if not cfg:
+            else:
                 st.caption("Per la lettura automatica serve l'assistente AI (lo stesso delle polizze).")
+            if modo == "📄 Un referto":
+                f = st.file_uploader("Referto (PDF)", type=["pdf"], key=f"sal_pdf_{v}")
+                if st.button("🤖 Leggi il referto", type="primary", disabled=not (f and cfg), key=f"sal_leggi_{v}"):
+                    with st.status("Leggo il referto… (di solito 1-2 minuti)", expanded=True) as box:
+                        try:
+                            dati = _leggi_referto(lettore, es, f.name, f.getvalue(), box.write)
+                        except lettore.ErroreLettura as e:
+                            box.update(label="Lettura non riuscita", state="error")
+                            st.error(f"Lettura non riuscita: {e}")
+                            return
+                        box.update(label="Referto letto", state="complete")
+                    st.session_state["sal_bozza"] = {"dati": dati, "pdf": (f.name, f.getvalue())}
+                    st.rerun()
+            else:
+                st.caption("I referti che **coincidono** con il riepilogo (o aggiungono solo valori mancanti) vengono "
+                           "salvati da soli, con il PDF allegato. Quelli con **differenze**, unità sconosciute o esami "
+                           "nuovi restano in coda e li controlli uno alla volta. Ogni referto richiede 1-2 minuti: "
+                           "meglio non più di 10 per volta, tenendo aperta la pagina.")
+                files = st.file_uploader("Referti (PDF)", type=["pdf"], accept_multiple_files=True,
+                                         key=f"sal_pdfs_{v}")
+                if st.button(f"🤖 Leggi {len(files or [])} referti", type="primary", disabled=not (files and cfg),
+                             key=f"sal_leggi_tutti_{v}"):
+                    log = []
+                    with st.status("Leggo i referti…", expanded=True) as box:
+                        for k, f in enumerate(files, start=1):
+                            box.write(f"**{k}/{len(files)} · {f.name}**")
+                            try:
+                                dati = _leggi_referto(lettore, S.esami(), f.name, f.getvalue(), box.write)
+                            except lettore.ErroreLettura as e:
+                                log.append(f"❌ {f.name}: lettura non riuscita ({e})")
+                                continue
+                            giorno, es_ora = _giorno(dati), S.esami()
+                            tab = S.abbina(dati.get("risultati", []), es_ora)
+                            if giorno is None or tab.empty:
+                                coda.append({"dati": dati, "pdf": (f.name, f.getvalue()), "da_coda": True})
+                                log.append(f"🔎 {f.name}: data non trovata, da controllare")
+                                continue
+                            tab = S.confronta(tab, giorno.isoformat(), es_ora)
+                            if S.da_controllare(tab):
+                                coda.append({"dati": dati, "pdf": (f.name, f.getvalue()), "da_coda": True})
+                                n_dif = int((tab["Esito"] == "⚠️ diverso").sum())
+                                n_new = int((tab["Esito"] == "➕ nuovo esame").sum())
+                                log.append(f"🔎 {giorno:%d/%m/%Y}: da controllare"
+                                           + (f" ({n_dif} differenze" if n_dif else " (")
+                                           + (f"{', ' if n_dif else ''}{n_new} esami nuovi" if n_new else "") + ")")
+                                continue
+                            S.salva_referto(giorno.isoformat(), dati.get("laboratorio") or "", tab, es_ora,
+                                            (f.name, f.getvalue()))
+                            n_ug = int((tab["Esito"] == "✅ uguale").sum())
+                            n_ag = int((tab["Esito"] == "➕ mancava").sum())
+                            log.append(f"✅ {giorno:%d/%m/%Y}: {n_ug} valori uguali al riepilogo"
+                                       + (f", {n_ag} aggiunti" if n_ag else "") + " · PDF allegato")
+                        box.update(label="Referti elaborati", state="complete")
+                    st.session_state["sal_log"] = log + ([f"🔎 {len(coda)} referti in coda da controllare"]
+                                                         if coda else [])
+                    st.session_state["sal_v"] = v + 1
+                    st.rerun()
         elif modo == "✍️ A mano":
             _a_mano(es)
         else:
@@ -241,47 +322,65 @@ def sezione_nuovo():
         return
 
     dati = bozza["dati"]
-    tab = S.abbina(dati.get("risultati", []), es)
-    st.success(f"Ho letto **{len(tab)}** risultati. Controlla gli abbinamenti (soprattutto le righe ⚠️) e salva.")
+    if bozza.get("da_coda"):
+        st.info(f"🔎 Referto da controllare: **{bozza['pdf'][0] if bozza.get('pdf') else ''}** · "
+                f"altri {len(coda)} in coda")
     c1, c2 = st.columns([1, 3])
-    try:
-        giorno0 = date.fromisoformat(str(dati.get("data_prelievo"))[:10])
-    except ValueError:
-        giorno0 = date.today()
-    giorno = c1.date_input("Data del prelievo", giorno0, format="DD/MM/YYYY", key=f"sal_gg_{v}")
+    giorno = c1.date_input("Data del prelievo", _giorno(dati) or date.today(), format="DD/MM/YYYY",
+                           key=f"sal_gg_{v}")
     lab = c2.text_input("Laboratorio", dati.get("laboratorio") or "", key=f"sal_lab_{v}")
+    tab = S.confronta(S.abbina(dati.get("risultati", []), es), giorno.isoformat(), es)
+    n = {k: int((tab["Esito"] == k).sum()) for k in ("✅ uguale", "⚠️ diverso", "➕ mancava", "➕ nuovo esame")}
     pr = S.prelievi()
     if not pr.empty and giorno.isoformat() in set(pr["data"]):
-        st.info(f"C'è già un prelievo del {giorno:%d/%m/%Y} nel riepilogo: i valori letti lo aggiorneranno "
-                "e il PDF verrà allegato.")
+        st.markdown(f"Il prelievo del **{giorno:%d/%m/%Y}** è già nel riepilogo. Confronto: **{n['✅ uguale']}** "
+                    f"uguali · **{n['⚠️ diverso']}** diversi · **{n['➕ mancava']}** mancanti nel riepilogo · "
+                    f"**{n['➕ nuovo esame']}** esami nuovi.")
+        if n["⚠️ diverso"]:
+            st.warning("Per i valori ⚠️ diversi scegli nella colonna **Usa** se tenere quello del referto o quello "
+                       "del riepilogo.")
+    else:
+        st.success(f"Ho letto **{len(tab)}** risultati. Controlla gli abbinamenti e salva.")
+    solo = st.toggle("Mostra solo le righe da controllare", bool(n["⚠️ diverso"] or n["➕ nuovo esame"]),
+                     key=f"sal_solo_{v}")
     opzioni = ["➕ Nuovo esame"] + [f"{r['nome']} | {r['unita']}" for _, r in S.ordina(es).iterrows()]
+    vista = tab[(tab["Esito"] != "✅ uguale") | tab["Fattore"].isna()] if solo else tab
     ed = st.data_editor(
-        tab, hide_index=True, width="stretch", key=f"sal_ed_{v}",
-        column_order=["Includi", "Nel referto", "Risultato", "Unità referto", "Esame nel riepilogo", "Fattore",
-                      "Controlla"],
-        disabled=["Nel referto", "Risultato", "Unità referto", "Controlla"],
+        vista, hide_index=True, width="stretch", key=f"sal_ed_{v}_{solo}_{giorno}",
+        column_order=["Includi", "Esito", "Nel referto", "Esame nel riepilogo", "Nel riepilogo", "Dal referto",
+                      "Usa", "Unità referto", "Fattore"],
+        disabled=["Esito", "Nel referto", "Nel riepilogo", "Dal referto", "Unità referto"],
         column_config={"Esame nel riepilogo": st.column_config.SelectboxColumn(options=opzioni, width="large"),
+                       "Usa": st.column_config.SelectboxColumn(options=["Referto", "Riepilogo"], width="small",
+                                                              help="Quale valore tenere nel riepilogo."),
+                       "Dal referto": st.column_config.TextColumn(
+                           help="Valore del referto già convertito nell'unità del riepilogo."),
                        "Fattore": st.column_config.NumberColumn(
                            format="%.4g", help="Valore nel riepilogo = valore del referto × fattore "
                                                "(es. 0,1 per passare da g/l a g/dl)."),
                        "Nel referto": st.column_config.TextColumn(width="medium")})
-    # se cambi l'esame abbinato, il fattore si ricalcola dalle unità
+    finale = tab.copy()
+    finale.loc[ed.index, ed.columns] = ed
     per_chiave = {f"{r['nome']} | {r['unita']}": r for _, r in es.iterrows()}
-    for i, r in ed.iterrows():
+    for i, r in finale.iterrows():       # se cambi l'esame abbinato, il fattore si ricalcola dalle unità
         if r["Esame nel riepilogo"] != tab.loc[i, "Esame nel riepilogo"] and r["Esame nel riepilogo"] in per_chiave:
-            ed.loc[i, "Fattore"] = S.fattore(r["Unità referto"], per_chiave[r["Esame nel riepilogo"]]["unita"])
-    mancano = ed[ed["Includi"] & ed["Fattore"].isna()]
+            finale.loc[i, "Fattore"] = S.fattore(r["Unità referto"], per_chiave[r["Esame nel riepilogo"]]["unita"])
+    mancano = finale[finale["Includi"] & finale["Fattore"].isna()]
     if not mancano.empty:
         st.warning("Indica il fattore di conversione per: " + ", ".join(mancano["Nel referto"]))
-    c1, c2 = st.columns([1, 1])
-    if c1.button(f"💾 Salva {int(ed['Includi'].sum())} risultati", type="primary", disabled=not mancano.empty,
+    c1, c2, c3 = st.columns([1.3, 1, 1])
+    if c1.button(f"💾 Salva {int(finale['Includi'].sum())} risultati", type="primary", disabled=not mancano.empty,
                  key=f"sal_salva_{v}"):
-        n, nuovi = S.salva_referto(giorno.isoformat(), lab.strip(), ed, es, bozza.get("pdf"))
-        st.session_state["sal_flash"] = f"Salvati {n} risultati del {giorno:%d/%m/%Y}" + (
+        k, nuovi = S.salva_referto(giorno.isoformat(), lab.strip(), finale, es, bozza.get("pdf"))
+        st.session_state["sal_flash"] = f"Salvati {k} risultati del {giorno:%d/%m/%Y}" + (
             f" ({nuovi} nuovi esami aggiunti al riepilogo)" if nuovi else "") + "."
         _annulla()
         st.rerun()
-    if c2.button("✖️ Annulla", key=f"sal_ann_{v}"):
+    if c2.button("⏭️ Salta questo referto" if coda else "✖️ Annulla", key=f"sal_ann_{v}"):
+        _annulla()
+        st.rerun()
+    if coda and c3.button("✖️ Svuota la coda", key=f"sal_svuota_{v}"):
+        coda.clear()
         _annulla()
         st.rerun()
 

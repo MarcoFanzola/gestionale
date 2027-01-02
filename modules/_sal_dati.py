@@ -321,6 +321,59 @@ def abbina(estratti: list[dict], catalogo: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(righe)
 
 
+def converti(r) -> tuple[float | None, str]:
+    """Valore e testo del referto portati nell'unità del riepilogo (es. 148 g/l -> 14,8; "< 0,60" mg/L -> "< 0,06")."""
+    f = r["Fattore"]
+    f = 1.0 if f is None or pd.isna(f) else float(f)
+    v = r["valore"] * f if r["valore"] is not None and not pd.isna(r["valore"]) else None
+    testo = r["Risultato"] if isinstance(r["Risultato"], str) else ""
+    if v is not None:
+        return v, formatta(round(v, 4))
+    if f != 1:
+        m = re.match(r"^\s*([<>≤≥]=?)\s*([\d.,]+)\s*$", testo)
+        if m:
+            testo = f"{m.group(1)} {formatta(round(float(m.group(2).replace(',', '.')) * f, 4))}"
+    return None, testo.strip()
+
+
+def _norm_testo(t) -> str:
+    return re.sub(r"\s+", "", str(t or "")).replace(".", ",").lower()
+
+
+def confronta(tab: pd.DataFrame, giorno: str, catalogo: pd.DataFrame) -> pd.DataFrame:
+    """Aggiunge il confronto con i valori già nel riepilogo per quella data: ✅ uguale, ⚠️ diverso, ➕ mancante."""
+    tab = tab.copy()
+    chiave = {f"{r['nome']} | {r['unita']}": int(r["id"]) for _, r in catalogo.iterrows()}
+    gia = db.leggi_df("""SELECT r.esame_id, r.valore, r.testo FROM sal_risultati r JOIN sal_prelievi p
+                         ON p.id = r.prelievo_id WHERE p.data = ?""", (giorno,))
+    gia = {int(r["esame_id"]): r for _, r in gia.iterrows()}
+    nel, nuovo, esito, usa = [], [], [], []
+    for _, r in tab.iterrows():
+        v, testo = converti(r)
+        nuovo.append(testo)
+        eid = chiave.get(r["Esame nel riepilogo"])
+        g = gia.get(eid) if eid else None
+        if g is None:
+            nel.append("")
+            esito.append("➕ nuovo esame" if r["Esame nel riepilogo"] == "➕ Nuovo esame" else "➕ mancava")
+            usa.append("Referto")
+            continue
+        nel.append(g["testo"] or "")
+        if v is not None and pd.notna(g["valore"]):
+            uguale = abs(v - g["valore"]) <= max(abs(g["valore"]) * 0.005, 0.0051)
+        else:
+            uguale = _norm_testo(testo) == _norm_testo(g["testo"])
+        esito.append("✅ uguale" if uguale else "⚠️ diverso")
+        usa.append("Referto")
+    tab["Nel riepilogo"], tab["Dal referto"], tab["Esito"], tab["Usa"] = nel, nuovo, esito, usa
+    return tab
+
+
+def da_controllare(tab: pd.DataFrame) -> bool:
+    """Serve il tuo controllo? (differenze, unità da convertire a mano, esami nuovi)"""
+    return bool(((tab["Esito"] == "⚠️ diverso") | tab["Fattore"].isna() | (tab["Esito"] == "➕ nuovo esame")).any())
+
+
 def salva_referto(giorno: str, laboratorio: str, righe: pd.DataFrame, catalogo: pd.DataFrame,
                   pdf: tuple[str, bytes] | None) -> tuple[int, int]:
     """Salva i risultati abbinati. Ritorna (risultati salvati, nuovi esami)."""
@@ -334,24 +387,20 @@ def salva_referto(giorno: str, laboratorio: str, righe: pd.DataFrame, catalogo: 
             if r["Esame nel riepilogo"] == "➕ Nuovo esame":
                 eid = _esame_id(conn, r["Nel referto"].upper(), r["Unità referto"])
                 nuovi += 1
-                unita_es = r["Unità referto"]
             else:
-                es = chiave[r["Esame nel riepilogo"]]
-                eid, unita_es = int(es["id"]), es["unita"]
-            v = r["valore"] * f if r["valore"] is not None and not pd.isna(r["valore"]) else None
-            testo = r["Risultato"]
-            if v is not None:
-                testo = formatta(round(v, 4))
-            elif isinstance(testo, str) and f != 1:        # "< 0,60" mg/L -> "< 0,06" mg/dl
-                m = re.match(r"^\s*([<>≤≥]=?)\s*([\d.,]+)\s*$", testo)
-                if m:
-                    testo = f"{m.group(1)} {formatta(round(float(m.group(2).replace(',', '.')) * f, 4))}"
-            _scrivi(conn, pid, eid, v, testo, 1 if r["fuori"] else 0, r["rif_testo"] or None)
+                eid = int(chiave[r["Esame nel riepilogo"]]["id"])
+            if r.get("Usa", "Referto") != "Riepilogo":      # per le differenze puoi tenere il valore del riepilogo
+                v, testo = converti(r)
+                _scrivi(conn, pid, eid, v, testo, 1 if r["fuori"] else 0, r["rif_testo"] or None)
             lo = r["rif_min"] * f if r["rif_min"] is not None and not pd.isna(r["rif_min"]) else None
             hi = r["rif_max"] * f if r["rif_max"] is not None and not pd.isna(r["rif_max"]) else None
-            if lo is not None or hi is not None or r["rif_testo"]:
+            rif = r["rif_testo"] or None
+            if f != 1 and (lo is not None or hi is not None):     # riferimento riportato nell'unità del riepilogo
+                rif = (f"{formatta(round(lo, 4))} - {formatta(round(hi, 4))}" if lo is not None and hi is not None
+                       else f"< {formatta(round(hi, 4))}" if hi is not None else f"> {formatta(round(lo, 4))}")
+            if lo is not None or hi is not None or rif:
                 conn.execute("UPDATE sal_esami SET rif_min = ?, rif_max = ?, rif_testo = ? WHERE id = ?",
-                             (lo, hi, r["rif_testo"] or None, eid))
+                             (lo, hi, rif, eid))
             conn.execute("INSERT OR REPLACE INTO sal_alias (nome_referto, unita_referto, esame_id, fattore) "
                          "VALUES (?,?,?,?)", (norm_nome(r["Nel referto"]), norm_unita(r["Unità referto"]), eid, f))
             salvati += 1
