@@ -102,10 +102,16 @@ def norm_unita(u: str | None) -> str:
         return ""
     t = str(u).strip().lower().replace(" ", "").replace("μ", "µ")
     t = t.replace("micromol", "µmol").replace("mcg", "µg")
+    t = re.sub(r"^[x×*]", "", t)                          # x10^3/µl -> 10^3/µl
+    t = re.sub(r"10(?:e|\*|\*\*|\^)?([369])", r"10^\1", t)  # 10e3, 10*3, 103 -> 10^3
+    t = t.replace("mm3", "µl").replace("mm³", "µl").replace("/ul", "/µl")   # 1 mm³ = 1 µl
+    t = re.sub(r"^gr/", "g/", t).replace("mgr/", "mg/")   # gr/dl -> g/dl
+    t = t.replace("meq/l", "mmol/l")                      # Na, K, Cl: 1 mEq/l = 1 mmol/l
     if t[:1] == "u" and t[1:2] in ("g", "m", "l", "i", "u"):
         t = "µ" + t[1:]                                  # ug/l, umol/l, uU/ml -> µ…
     t = re.sub(r"(?<=[µm])(ui|ul|u)(?=/)", "u", t)       # µUI/ml, µUl/ml, mUI/ml -> µu/ml, mu/ml
-    t = {"10^3/µl": "g/l", "10^9/l": "g/l", "10^6/µl": "t/l", "10^12/l": "t/l",
+    t = {"10^3/µl": "g/l", "10^9/l": "g/l", "10^6/µl": "t/l", "10^12/l": "t/l", "mila/µl": "g/l",
+         "migl/µl": "g/l", "mil/µl": "t/l", "milioni/µl": "t/l",
          "ml/min/1,73m²": "ml/min/1,73mq", "ml/min/1.73m2": "ml/min/1,73mq"}.get(t, t)
     return t
 
